@@ -3253,7 +3253,7 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
         const detail = `Agent session ${name.name} stopped before producing a final result file${task.resultFilePath ? ` (${task.resultFilePath})` : ""}.${
           bestText !== lastAssistantText
             ? ` Best analysis excerpt (${bestText.length} chars): ${bestText.slice(0, 1600)}`
-            : ` Last partial output: ${lastAssistantText.slice(0, 1200)}`
+            : ` Last partial output: ${lastAssistantText.slice(0, 4000)}`
         }`;
         const hasUsefulPartial = /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(bestText);
         return {
