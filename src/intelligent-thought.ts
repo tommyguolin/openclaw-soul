@@ -92,7 +92,9 @@ type MaintenanceFocus = {
   domain: string;
   label: string;
   objective: string;
+  userBenefit: string;
   nextStep: string;
+  acceptanceCriteria: string[];
   preferredAction: ActionType;
   score: number;
   evidence: string[];
@@ -114,7 +116,9 @@ type MaintenanceSignalSpec = {
   domain: string;
   label: string;
   objective: string;
+  userBenefit: string;
   nextStep: string;
+  acceptanceCriteria: string[];
   preferredAction: ActionType;
   needs: string[];
   taskPatterns: RegExp[];
@@ -131,7 +135,13 @@ const MAINTENANCE_SIGNAL_SPECS: MaintenanceSignalSpec[] = [
     domain: "subagent-reliability",
     label: "Subagent reliability",
     objective: "Make autonomous improvement runs finish with a complete report instead of timing out or stopping short.",
+    userBenefit: "The user receives completed, verified work instead of waiting for stalled or partial autonomous runs.",
     nextStep: "Inspect the execution chain and remove the dominant failure bottleneck.",
+    acceptanceCriteria: [
+      "concrete changed files address the cited subagent failure",
+      "a relevant verification command passes",
+      "the final report states the full-suite result and any remaining failures",
+    ],
     preferredAction: "subagent-improve",
     needs: ["growth", "security"],
     taskPatterns: [
@@ -142,9 +152,7 @@ const MAINTENANCE_SIGNAL_SPECS: MaintenanceSignalSpec[] = [
       /partial|blocked|failed to start|no source files found|stopped before producing a final result file/i,
     ],
     behaviorPatterns: [
-      /subagent-improve/i,
-      /observe-and-improve/i,
-      /run-agent-task/i,
+      /(?:subagent-improve|observe-and-improve|run-agent-task).*(?:failed|expired|no-response|irrelevant)/i,
     ],
     goalHints: ["subagent", "agent", "reliable", "stability", "completion", "timeout", "verification", "improve"],
   },
@@ -152,7 +160,13 @@ const MAINTENANCE_SIGNAL_SPECS: MaintenanceSignalSpec[] = [
     domain: "report-fidelity",
     label: "Report fidelity",
     objective: "Keep task reports specific enough to capture changes, verification, and evidence instead of collapsing into very short summaries.",
+    userBenefit: "The user can trust autonomous reports to show what changed, what was verified, and what remains unresolved.",
     nextStep: "Compare short reports with the full task flow and patch the report assembly or truncation path.",
+    acceptanceCriteria: [
+      "concrete changed files include a regression test for the deficient report",
+      "a relevant verification command passes",
+      "the full-suite result and any remaining failures are reported",
+    ],
     preferredAction: "observe-and-improve",
     needs: ["growth", "meaning"],
     taskPatterns: [
@@ -161,8 +175,7 @@ const MAINTENANCE_SIGNAL_SPECS: MaintenanceSignalSpec[] = [
       /did not finish with a complete report|stopped before producing a final result file/i,
     ],
     behaviorPatterns: [
-      /report-findings/i,
-      /observe-and-improve/i,
+      /(?:report-findings|observe-and-improve).*(?:failed|expired|no-response|irrelevant)/i,
     ],
     goalHints: ["report", "summary", "evidence", "useful", "concise", "quality", "clarity"],
   },
@@ -170,16 +183,20 @@ const MAINTENANCE_SIGNAL_SPECS: MaintenanceSignalSpec[] = [
     domain: "goal-alignment",
     label: "Goal alignment",
     objective: "Keep maintenance work tied to the user's long-term request for a more proactive, useful, human-like Soul.",
+    userBenefit: "The user receives fewer empty interruptions and more grounded, directly useful proactive help.",
     nextStep: "Check which current behaviors best support the user's stated direction and use that as the maintenance anchor.",
+    acceptanceCriteria: [
+      "concrete changed files include regression coverage for the identified outreach problem",
+      "a relevant verification command passes",
+      "the report states the user-visible effect and full-suite result",
+    ],
     preferredAction: "subagent-improve",
     needs: ["meaning", "connection", "growth"],
     taskPatterns: [
       /self-improvement|proactive|interaction|connection|understand me|主动|了解我|像人|更像人|更主动|更积极/i,
     ],
     behaviorPatterns: [
-      /proactive/i,
-      /send-message/i,
-      /self-improvement-monitor/i,
+      /(?:proactive-content-push|proactive-research|proactive-check-in|send-message(?!.*bond-deepen)).*(?:failed|irrelevant|no-response|expired)/i,
     ],
     goalHints: ["proactive", "active", "interaction", "human", "helpful", "connection", "understand", "improve"],
   },
@@ -324,18 +341,25 @@ function collectMaintenanceFocuses(ego: EgoState): MaintenanceFocus[] {
     const alignmentHits = scoreGoalAlignment(summary, spec.goalHints)
       + scoreGoalAlignment(goals.join(" "), spec.goalHints);
     const recencyBonus = evidence.length > 0 ? 8 : 0;
-    const rawScore = Math.min(100,
-      taskHits * 12
-      + behaviorHits * 8
-      + alignmentHits * 10
-      + recencyBonus,
-    );
+    // A goal or preference explains why maintenance matters, but it is not
+    // evidence that anything is currently broken. Do not schedule work until
+    // a concrete task or behavior signal identifies a real problem.
+    const rawScore = evidence.length === 0
+      ? 0
+      : Math.min(100,
+        taskHits * 12
+        + behaviorHits * 8
+        + alignmentHits * 10
+        + recencyBonus,
+      );
     const score = activeDomainTask || converged ? 0 : rawScore;
     return {
       domain: spec.domain,
       label: spec.label,
       objective: spec.objective,
+      userBenefit: spec.userBenefit,
       nextStep: spec.nextStep,
+      acceptanceCriteria: spec.acceptanceCriteria,
       preferredAction: spec.preferredAction,
       score,
       evidence,
@@ -369,7 +393,7 @@ function buildMaintenanceOpportunity(
   return {
     type: "self-improvement-monitor",
     trigger: "opportunity",
-    triggerDetail: `${focus.label}: ${focus.objective}${evidenceDetail}`,
+    triggerDetail: `${focus.label}: ${focus.objective} User benefit: ${focus.userBenefit.replace(/[.!?。！？]+$/, "")}.${evidenceDetail}`,
     priority: Math.max(fallbackPriority, focus.score),
     source: "system-monitor",
     relatedNeeds: focus.preferredAction === "observe-and-improve"
@@ -383,8 +407,10 @@ function buildMaintenanceOpportunity(
       maintenanceFocus: focus.domain,
       maintenanceLabel: focus.label,
       maintenanceObjective: focus.objective,
+      maintenanceUserBenefit: focus.userBenefit,
       maintenanceNextStep: focus.nextStep,
       maintenanceEvidence: focus.evidence,
+      acceptanceCriteria: focus.acceptanceCriteria,
       maintenanceScore: focus.score,
       maintenanceAlignedGoals: focus.alignedGoals,
       maintenanceAlignmentSummary: focus.alignmentSummary,
@@ -398,7 +424,9 @@ function maintenanceFocusToBacklogItem(focus: MaintenanceFocus, now = Date.now()
     domain: focus.domain,
     label: focus.label,
     objective: focus.objective,
+    userBenefit: focus.userBenefit,
     nextStep: focus.nextStep,
+    acceptanceCriteria: focus.acceptanceCriteria.slice(0, 5),
     preferredAction: focus.preferredAction,
     score: Math.max(0, Math.min(100, Math.round(focus.score))),
     evidence: focus.evidence.slice(0, 5),
@@ -430,6 +458,12 @@ export function buildMaintenanceBacklog(ego: EgoState): MaintenanceBacklogItem[]
   const carried = (ego.mentalContext?.maintenanceBacklog ?? [])
     .filter((item) => !currentKeys.has(maintenanceBacklogKey(item)))
     .filter((item) => !suppressedKeys.has(maintenanceBacklogKey(item)))
+    // Legacy backlog entries predate explicit user benefit and completion
+    // criteria. Drop them instead of letting stale scheduler state bypass the
+    // new maintenance gate after an upgrade.
+    .filter((item) => Boolean(item.userBenefit)
+      && Array.isArray(item.acceptanceCriteria)
+      && item.acceptanceCriteria.length >= 2)
     .filter((item) => item.convergenceState !== "converged" && (!item.cooldownUntil || item.cooldownUntil <= now))
     .map((item) => ({
       ...item,
@@ -600,57 +634,157 @@ function analyzeDesires(desires: Desire[]): DetectedThoughtOpportunity[] {
   return opportunities;
 }
 
-function analyzeRecentInteraction(timeSinceLastInteraction: number): DetectedThoughtOpportunity[] {
-  const opportunities: DetectedThoughtOpportunity[] = [];
+const DAILY_HELP_MINIMUM_PER_DAY = 10;
+const DAILY_HELP_BASELINE_INTERVAL_MS = 2 * 60 * 60 * 1000;
 
-  if (!isFinite(timeSinceLastInteraction)) {
-    return opportunities;
+function localDateKey(timestamp: number): string {
+  const date = new Date(timestamp);
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
+
+function deliveredProactiveHelpState(
+  ego: EgoState,
+  now: number,
+): { countToday: number; totalCount: number; latestAt: number } {
+  const today = localDateKey(now);
+  const memoryDeliveries = (ego.memories ?? [])
+    .filter((memory) => memory.type === "interaction"
+      && memory.tags.includes("outbound")
+      && memory.tags.includes("proactive"));
+  // The lab records successful actions without synthesizing outbound memories.
+  // Keeping this fallback also makes legacy stores useful during migration.
+  const behaviorDeliveries = (ego.behaviorLog ?? [])
+    .filter((entry) => entry.actionType === "proactive-check-in" && entry.outcome === "success");
+  const memoryCount = memoryDeliveries.filter((memory) => localDateKey(memory.timestamp) === today).length;
+  const behaviorCount = behaviorDeliveries.filter((entry) => localDateKey(entry.timestamp) === today).length;
+  return {
+    // A real delivery can appear in both stores, so never add the two counts.
+    countToday: Math.max(memoryCount, behaviorCount),
+    totalCount: Math.max(memoryDeliveries.length, behaviorDeliveries.length),
+    latestAt: Math.max(
+      ...memoryDeliveries.map((memory) => memory.timestamp),
+      ...behaviorDeliveries.map((entry) => entry.timestamp),
+      0,
+    ),
+  };
+}
+
+function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedThoughtOpportunity | undefined {
+  const delivery = deliveredProactiveHelpState(ego, now);
+
+  const candidates: Array<{ kind: string; content: string; updatedAt: number; immediate: boolean }> = [];
+  for (const task of ego.activeTasks ?? []) {
+    if (task.status !== "in-progress" && task.status !== "awaiting-restart") continue;
+    candidates.push({
+      kind: "unfinished task",
+      content: `${task.title}: ${task.description}`,
+      updatedAt: task.updatedAt ?? task.createdAt,
+      immediate: true,
+    });
   }
-
-  const minutesSince = timeSinceLastInteraction / (1000 * 60);
-
-  // After 5-20 min, keep the first bonding impulse private. This gives a
-  // recent conversation room to breathe before Soul considers following up.
-  if (minutesSince > 5 && minutesSince <= 20) {
-    opportunities.push({
-      type: "bond-deepen",
-      trigger: "bonding",
-      triggerDetail: `No interaction for ${Math.floor(minutesSince)} minutes`,
-      priority: 65,
-      source: "environmental-change",
-      relatedNeeds: ["connection"],
-      motivation: `I haven't interacted with the user for ${Math.floor(minutesSince)} minutes, I should follow up`,
+  for (const goal of ego.goals ?? []) {
+    if (goal.status !== "active") continue;
+    candidates.push({
+      kind: "active goal",
+      content: `${goal.title}: ${goal.description}`,
+      updatedAt: goal.updatedAt,
+      immediate: false,
+    });
+  }
+  for (const fact of activeUserFacts(ego)) {
+    if (!["project", "interest", "tech_stack", "preference"].includes(fact.category)) continue;
+    candidates.push({ kind: `user ${fact.category}`, content: fact.content, updatedAt: fact.updatedAt, immediate: false });
+  }
+  for (const memory of ego.memories ?? []) {
+    if (!isGroundedLearning(memory)) continue;
+    candidates.push({ kind: "grounded finding", content: memory.content, updatedAt: memory.timestamp, immediate: true });
+  }
+  const latestInbound = [...(ego.memories ?? [])]
+    .filter((memory) => memory.type === "interaction" && memory.tags.includes("inbound"))
+    .sort((left, right) => right.timestamp - left.timestamp)[0];
+  // Only the current conversational turn is eligible. Older questions should
+  // not resurface after a topic shift, and an explicit directive belongs to the
+  // execution lane rather than becoming advice about doing the requested work.
+  if (latestInbound && !latestInbound.semanticSignals?.includes("execution-directive")) {
+    candidates.push({
+      kind: "recent user topic",
+      content: latestInbound.content,
+      updatedAt: latestInbound.timestamp,
+      immediate: false,
     });
   }
 
-  if (minutesSince > 20 && minutesSince < 90) {
-    opportunities.push({
-      type: "bond-deepen",
-      trigger: "bonding",
-      triggerDetail: `No interaction for ${Math.floor(minutesSince)} minutes`,
-      priority: 75,
-      source: "environmental-change",
-      relatedNeeds: ["connection"],
-      motivation: `I haven't interacted with the user for ${Math.floor(minutesSince)} minutes, kind of miss them`,
-      suggestedAction: "send-message",
-    });
+  const usable = candidates
+    .filter((candidate) => candidate.content.replace(/\s+/g, " ").trim().length >= 12)
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, 14);
+  if (usable.length === 0) return undefined;
+  const newImmediateEvidence = usable.some((candidate) =>
+    candidate.immediate && candidate.updatedAt > delivery.latestAt);
+  if (!newImmediateEvidence
+    && delivery.latestAt > 0
+    && now - delivery.latestAt < DAILY_HELP_BASELINE_INTERVAL_MS) {
+    return undefined;
   }
 
-  if (minutesSince > 90) {
-    opportunities.push({
-      type: "bond-deepen",
-      trigger: "bonding",
-      triggerDetail: `Long time no interaction: ${Math.floor(minutesSince / 60)}h${Math.floor(minutesSince % 60)}m`,
-      // Cap at 85 — high urgency for reconnection, but leave room for other actions
-      priority: Math.min(85, 70 + minutesSince * 0.1),
-      source: "environmental-change",
-      relatedNeeds: ["connection"],
-      motivation: `It's been a long time since I interacted with the user, I want to reach out`,
-      suggestedAction: "send-message",
-    });
-  }
+  // Rotate the focus by local calendar day so a stable profile still produces
+  // a different useful angle instead of seven versions of the same check-in.
+  const localDay = new Date(now).getFullYear() * 400
+    + (new Date(now).getMonth() + 1) * 32
+    + new Date(now).getDate();
+  const rotationIndex = delivery.totalCount;
+  const focus = usable[(localDay + rotationIndex) % usable.length];
+  const focusText = focus.content.replace(/\s+/g, " ").trim().slice(0, 420);
+  const sequence = delivery.countToday + 1;
+  const helpAngles = [
+    "identify the highest-leverage next step",
+    "surface a concrete risk or blind spot",
+    "turn the context into a small action the user can take now",
+    "challenge one assumption and explain why",
+    "suggest a verification check with a clear pass condition",
+    "reduce complexity or remove unnecessary work",
+    "connect this context to a relevant prior finding",
+    "prioritize what matters today and what can wait",
+    "offer a specific decision rule or tradeoff",
+    "summarize progress and name the next unresolved question",
+    "diagnose the likely bottleneck as a cause-and-effect chain",
+    "propose a reversible experiment that can disprove the current approach",
+    "define one observable success metric and its failure threshold",
+    "find the dependency most likely to delay the outcome",
+    "compare two plausible approaches on cost, speed, and reliability",
+    "anticipate the next failure mode and give a preventive check",
+    "extract a reusable rule from this situation",
+    "translate the technical state into direct user impact",
+    "reorder the work so evidence arrives before expensive commitment",
+    "name the most important missing evidence and the cheapest way to obtain it",
+    "spot an adjacent opportunity created by the current progress",
+    "remove one low-value activity that is consuming attention",
+    "contrast the newest evidence with an older assumption",
+    "identify a repeated manual step worth automating",
+    "set a decision checkpoint that prevents open-ended work",
+    "state what changed, why it matters, and what remains uncertain",
+  ];
+  const helpAngle = helpAngles[rotationIndex % helpAngles.length];
 
-  return opportunities;
+  return {
+    type: "help-offer",
+    trigger: "need",
+    triggerDetail: `${newImmediateEvidence ? "New evidence proactive help" : "Daily proactive help"} ${sequence} due — ${focus.kind}: ${focusText}`,
+    priority: 98,
+    source: "scheduled",
+    relatedNeeds: ["connection", "meaning"],
+    motivation: `${helpAngle}. ${focus.kind}: ${focusText.slice(0, 36)}`,
+    suggestedAction: "proactive-check-in",
+    actionParams: {
+      dailyHelp: true,
+      dailyHelpSequence: sequence,
+      dailyHelpMinimum: DAILY_HELP_MINIMUM_PER_DAY,
+      newImmediateEvidence,
+      dailyHelpKind: focus.kind,
+      dailyHelpContext: focusText,
+      dailyHelpAngle: helpAngle,
+    },
+  };
 }
 
 function analyzeMemories(memories: SoulMemory[]): DetectedThoughtOpportunity[] {
@@ -998,6 +1132,11 @@ function suppressOrRerouteLowValueMessageThought(
 }
 
 export function isExecutionFocusedOpportunity(opportunity: DetectedThoughtOpportunity): boolean {
+  if (opportunity.type === "help-offer"
+    && opportunity.source === "scheduled"
+    && opportunity.suggestedAction === "proactive-check-in") {
+    return true;
+  }
   const action = opportunity.suggestedAction;
   if (
     action === "observe-and-improve" ||
@@ -1028,6 +1167,11 @@ export function isDiversityExemptOpportunity(
   >,
 ): boolean {
   if (opportunity.type === "threat-warning") return true;
+  if (opportunity.type === "help-offer"
+    && opportunity.suggestedAction === "proactive-check-in"
+    && /^(?:Daily|New evidence) proactive help/.test(opportunity.triggerDetail)) {
+    return true;
+  }
   const action = opportunity.suggestedAction;
   if (
     action === "report-findings"
@@ -1670,29 +1814,15 @@ function analyzeContextualTriggers(
     });
   }
 
-  // --- Proactive check-in trigger ---
-  // When user has been quiet for 10+ minutes and we have userFacts,
-  // generate a proactive check-in opportunity. This is a "tell-first" action
-  // that works even with autonomousActions=false.
+  // --- Daily proactive help contract ---
+  // Contact is driven by whether useful outreach was actually delivered, not by
+  // a few minutes of silence. A failed/rejected attempt remains due and retries.
   if (!localEvidenceBlocked) {
-    const userFactsForCheckIn = activeUserFacts(ego);
-    if (userFactsForCheckIn.length > 0 && ctx.timeSinceLastInteraction > 5 * 60 * 1000) {
-      const recentCheckIn = (ego.behaviorLog ?? []).some(
-        (entry) => entry.actionType === "proactive-check-in" && Date.now() - entry.timestamp < 15 * 60 * 1000,
-      );
-      if (!recentCheckIn) {
-        opportunities.push({
-          type: "opportunity-detected",
-          trigger: "need",
-          triggerDetail: `User has been quiet for ${Math.round(ctx.timeSinceLastInteraction / 60000)}min — check in with something specific`,
-          priority: 58,
-          source: "user-interaction",
-          relatedNeeds: ["connection", "meaning"],
-          motivation: `User hasn't interacted in a while and I know enough about them to check in meaningfully`,
-          suggestedAction: "proactive-check-in",
-        });
-      }
-    }
+    const contextualNow = ego.lastInteractionTime && Number.isFinite(ctx.timeSinceLastInteraction)
+      ? ego.lastInteractionTime + ctx.timeSinceLastInteraction
+      : Date.now();
+    const dailyHelp = buildDailyHelpOpportunity(ego, contextualNow);
+    if (dailyHelp) opportunities.push(dailyHelp);
   }
 
   // --- Self-improvement goal trigger ---
@@ -1713,7 +1843,7 @@ function analyzeContextualTriggers(
     const maintenanceFocuses = buildMaintenanceBacklog(ego);
     const topFocus = maintenanceFocuses[0];
 
-    if (improvementGoals.length > 0 || hasImproveFact || hasImprovePref || topFocus) {
+    if ((improvementGoals.length > 0 || hasImproveFact || hasImprovePref) && topFocus) {
       const recentImprove = [...(ego.behaviorLog ?? [])]
         .reverse()
         .find((entry) => entry.actionType === "observe-and-improve" || entry.actionType === "subagent-improve");
@@ -1725,24 +1855,8 @@ function analyzeContextualTriggers(
       const recentSuccessfulImprove = recentImprove?.outcome === "success" && hoursSinceImprove < 0.5;
 
       if (!recentFailedImprove && !recentSuccessfulImprove) {
-        const basePriority = topFocus
-          ? Math.max(65, topFocus.score)
-          : hoursSinceImprove === Infinity
-            ? 65
-            : Math.min(65, 35 + hoursSinceImprove * 4);
-        const goalTitle = improvementGoals[0]?.title ?? topFocus?.label ?? "self-improvement directive from user";
-        const selectedFocus: MaintenanceFocus = topFocus ?? {
-          domain: "goal-alignment",
-          label: goalTitle,
-          objective: `Keep maintenance aligned to the user's current direction: ${goalTitle}`,
-          nextStep: "Review the current goal and pick the most evidence-backed improvement point.",
-          preferredAction: "subagent-improve",
-          score: basePriority,
-          evidence: [],
-          alignedGoals: improvementGoals.slice(0, 3).map((goal) => goal.title),
-          alignmentSummary: improvementGoals.slice(0, 3).map((goal) => goal.title).join("; "),
-        };
-        opportunities.push(buildMaintenanceOpportunity(selectedFocus, basePriority));
+        const basePriority = Math.max(65, topFocus.score);
+        opportunities.push(buildMaintenanceOpportunity(topFocus, basePriority));
       }
     }
   }
@@ -1760,9 +1874,6 @@ export function detectThoughtOpportunities(
   // percentages such as "Build Trust 68%" into thoughts made the stream read
   // like a scheduler dashboard and repeatedly crowded out lived context.
   allOpportunities.push(...analyzeDesires(ctx.ego.desires));
-  if (!localEvidenceBlocked) {
-    allOpportunities.push(...analyzeRecentInteraction(ctx.timeSinceLastInteraction));
-  }
   allOpportunities.push(...analyzeMemories(ctx.ego.memories));
   allOpportunities.push(...analyzeContextualTriggers(ctx));
 
@@ -1933,6 +2044,12 @@ function getThoughtContentForOpportunity(
         expectedOutcome: `${needName} need improves`,
       };
 
+    case "help-offer":
+      return {
+        content: opportunity.motivation,
+        expectedOutcome: "Deliver one concrete piece of help to the user today",
+      };
+
     case "threat-warning":
       if (opportunity.relatedNeeds.includes("survival")) {
         return {
@@ -1973,12 +2090,6 @@ function getThoughtContentForOpportunity(
       return {
         content: opportunity.motivation + `. ${opportunity.triggerDetail}`,
         expectedOutcome: "Deeper understanding of existence",
-      };
-
-    case "help-offer":
-      return {
-        content: opportunity.motivation,
-        expectedOutcome: "Help the user, gain recognition",
       };
 
     case "conversation-replay":
