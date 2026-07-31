@@ -246,7 +246,11 @@ export interface MaintenanceBacklogItem {
   domain: string;
   label: string;
   objective: string;
+  /** Concrete way this work improves the user's experience or outcome. */
+  userBenefit: string;
   nextStep: string;
+  /** Evidence that must be present before maintenance can claim completion. */
+  acceptanceCriteria: string[];
   preferredAction: ActionType;
   score: number;
   evidence: string[];

@@ -242,7 +242,7 @@ Quality flags describe the recent trajectory rather than permanently poisoning a
 
 Attention remains private: the candidate is marked `attended` and journaled as an actionless `reflect-on-memory` thought, but it bypasses the normal thought handler, message sender, and action executor. `thought-pool.json` includes aggregate metrics for activation rate, maturity, attention, cognitive moves, remote association, source-memory age, natural silence, resolved-topic recurrence, contradicted premises, useful-surprise proxy, and low-coherence/task/meta leakage. `NO_THOUGHT` is a valid observation outcome rather than a generation failure.
 
-On startup, legacy candidates are revalidated against the current grounded memories. Historical maturity built from unrelated memory IDs or model-generated repetition is demoted before Attention or Expression review. During normal running, a third consecutive question/speculation becomes a measured silence, and proactive permission/menu questions are rejected unless the message contains an actual finding rather than a choice of future work.
+On startup, legacy candidates are revalidated against the current grounded memories. Historical maturity built from unrelated memory IDs or model-generated repetition is demoted before Attention or Expression review. During normal running, a third consecutive question/speculation becomes a measured silence. A concrete proactive message phrased as a permission/menu question or future/meta-work promise receives one constrained rewrite into a direct, present-focused finding or recommendation; if the rewrite still fails the quality gate, it remains silent. Unsupported evidence, repetition, and low-value content are never repaired around the gate.
 
 Local project evidence is treated differently from general knowledge. Questions about backtests, OOS CAGR, MaxDD, logs, scripts, deployment, or local result versions are routed to local analysis rather than `search-web`; if Soul has no explicit local file or path to inspect, it records an internal `local-evidence-target-missing` result and does not send a fabricated answer.
 
@@ -264,8 +264,8 @@ All options have sensible defaults. Only configure what you need.
 
 - **`autonomousActions`** — Allow Soul to edit files and run commands. When `false`, Soul can still read files and run diagnostics, but cannot modify anything. When `true`, Soul can fix bugs, edit its own code, and run any command.
 - **`thoughtFrequency`** — How often Soul thinks and attempts actions. `0.2`-`0.4` is useful for accelerated testing, `1.0` for default, `2.0` for quiet.
-- **`expressionFrequency`** — Ordinary user-visible proactive pacing. Set `thoughtFrequency=0.3` and `expressionFrequency=1.0` to observe cognition quickly without making the assistant three times chattier. Task-result delivery and startup greetings follow their own rules.
-- **`cognitionMode`** — `legacy` keeps current behavior. `observe` records activation without an LLM. `shadow` generates private thoughts into an isolated experiment pool. `primary` makes Activation/Workspace the ordinary private-thought source while keeping operational detectors and every existing expression/action safety gate; Activation-origin outreach is capped at one sent item per 24 hours.
+- **`expressionFrequency`** — Ordinary user-visible proactive pacing. Set `thoughtFrequency=0.3` and `expressionFrequency=1.0` to observe cognition quickly without making the assistant three times chattier. Task-result delivery follows its own rules; gateway startup is silent until Soul has grounded user value to share.
+- **`cognitionMode`** — `legacy` keeps current behavior. `observe` records activation without an LLM. `shadow` generates private thoughts into an isolated experiment pool. `primary` makes Activation/Workspace the ordinary private-thought source while keeping operational detectors and every existing expression/action safety gate.
 - **`cognitiveTemperament`** — Controls associative breadth inside private cognition: `focused` favors near continuity, `balanced` is the default, and `expansive` permits more structurally bridged material. Active troubleshooting automatically narrows regardless of this setting.
 - **`expressionPolicy`** — `legacy` disables the feedback layer. With `cognitionMode=primary`, `observe` records objective reply/no-reply observations without changing behavior, while `adaptive` lets high-confidence explicit feedback adjust expression waiting time and value threshold only. No reply is recorded as uncertain, never as automatic rejection or annoyance.
 - **`checkIntervalMs`** — Base thought-cycle interval in milliseconds. The default is 60 seconds; use a larger value to reduce background activity.
@@ -343,12 +343,15 @@ Use `--respect-scheduling false` to evaluate every virtual step as an eligible
 thought cycle. This is useful for stress-testing novelty and repetition gates
 without conflating them with production timing.
 
-Optional thoughts are accepted only when they add information. Reworded
+Optional private thoughts are accepted only when they add information. Reworded
 conclusions, repeated cognitive moves for the same opportunity family, and
-empty intentions to help or share become natural silence. Relationship outreach
-and proactive content families retain production-scale 24-hour topic rest even
-when `thoughtFrequency` is accelerated; explicit user-directed work, task-result
-delivery, and threat warnings are never discarded by this diversity gate.
+empty intentions to help or share become natural silence. User-visible proactive
+help follows a separate delivery contract: grounded context is rotated through
+distinct analytical angles on a roughly two-hour baseline (at least about ten
+opportunities per day), while newly completed tasks and grounded findings can
+trigger additional outreach immediately. There is no daily count ceiling.
+Every generated message still passes factuality, usefulness, semantic-quality,
+similarity, active-conversation, and channel-delivery gates.
 
 Run the minimal 80/20 experiment (80% current pipeline, 20% remote-memory spontaneous path):
 

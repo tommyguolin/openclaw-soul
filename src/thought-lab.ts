@@ -168,6 +168,11 @@ function topicKey(content: string): string {
 }
 
 function opportunityDiversityKey(opportunity: DetectedThoughtOpportunity): string {
+  if (opportunity.type === "help-offer"
+    && opportunity.source === "scheduled"
+    && opportunity.suggestedAction === "proactive-check-in") {
+    return "family:daily-help";
+  }
   if (opportunity.type === "bond-deepen" || opportunity.suggestedAction === "proactive-check-in") {
     return "family:relationship-outreach";
   }
@@ -181,6 +186,11 @@ function opportunityDiversityKey(opportunity: DetectedThoughtOpportunity): strin
 }
 
 function opportunityRestMs(opportunity: DetectedThoughtOpportunity): number {
+  if (opportunity.type === "help-offer"
+    && opportunity.source === "scheduled"
+    && opportunity.suggestedAction === "proactive-check-in") {
+    return 5 * 60_000;
+  }
   if (opportunity.type === "bond-deepen" || opportunity.suggestedAction === "proactive-check-in") {
     return 24 * 60 * 60_000;
   }

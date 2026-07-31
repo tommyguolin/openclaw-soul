@@ -274,7 +274,7 @@ test("timed laboratory simulation advances a virtual day without waiting or muta
   }
 });
 
-test("a quiet virtual week becomes selective instead of repeating one proactive thought", async () => {
+test("a quiet virtual week meets the proactive-help floor without a daily cap", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-soul-lab-week-"));
   const storePath = path.join(dir, "ego.json");
   const startTime = Date.UTC(2026, 6, 24, 0, 0, 0);
@@ -311,11 +311,10 @@ test("a quiet virtual week becomes selective instead of repeating one proactive 
       thoughtFrequency: 0.5,
       seed: 20260724,
     });
-    assert(result.metrics.generated >= 2);
-    assert(result.metrics.generated < 20);
-    assert(result.metrics.sameTopicRepetitionRate <= 0.1);
-    assert(result.metrics.meaningfulThoughtRate >= 0.5);
-    assert(result.metrics.averageNoveltyScore >= 0.65);
+    assert(result.metrics.generated >= 70);
+    assert(result.metrics.distributions.thoughtType["help-offer"] >= 70);
+    assert(result.metrics.groundedThoughtRate >= 0.95);
+    assert(result.metrics.semanticDiversity >= 0.8);
     assert(result.metrics.skipped > result.metrics.generated);
     assert.equal(await fs.promises.readFile(storePath, "utf8"), snapshot);
   } finally {
@@ -323,7 +322,7 @@ test("a quiet virtual week becomes selective instead of repeating one proactive 
   }
 });
 
-test("virtual timeline permits one same-move iteration for new evidence, then suppresses looping", async () => {
+test("virtual timeline keeps the proactive-help baseline without imposing a daily cap", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-soul-lab-episode-"));
   const storePath = path.join(dir, "ego.json");
   const startTime = Date.UTC(2026, 6, 24, 0, 0, 0);
@@ -362,9 +361,9 @@ test("virtual timeline permits one same-move iteration for new evidence, then su
       }],
     });
     const relationshipHours = result.records
-      .filter((record) => record.thoughtType === "bond-deepen")
+      .filter((record) => record.thoughtType === "help-offer")
       .map((record) => record.elapsedMinutes / 60);
-    assert.deepEqual(relationshipHours, [0, 24]);
+    assert.deepEqual(relationshipHours, [0, 12, 24, 36, 48, 60, 72]);
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true });
   }

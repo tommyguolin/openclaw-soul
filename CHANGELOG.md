@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+- **Make proactive help frequent without a daily ceiling**: Soul now targets at least roughly ten grounded help opportunities per day on a two-hour baseline, immediately surfaces new task evidence or grounded findings, rotates projects/goals/facts through distinct analytical angles, counts only delivered outreach, and retries rejected/failed attempts. Generic silence-based bonding messages were removed; factuality, semantic-quality, similarity, and active-conversation gates still apply.
 ### Changes
 
+- **Keep gateway startup silent**: Soul no longer sends an availability-only greeting after startup; it waits for a grounded finding, completed task result, or other concrete user value.
+- **Require evidence and acceptance criteria for maintenance**: Scheduled self-improvement now needs a concrete failure signal, explicit user benefit, goal alignment, and at least two verification criteria. Successful `report-findings` events can no longer feed a new `goal-alignment` maintenance loop.
+- **Measure proactive help quality over seven days**: Expression feedback now reports sent, confirmed-helpful, engaged, negative, unknown, task-result, helpful-rate, and feedback-coverage metrics while keeping no-reply neutral.
+- **Repair useful outreach instead of dropping it**: A concrete proactive check-in that is phrased as a permission question, choice menu, or future/meta-work promise now gets one evidence-preserving rewrite attempt before it is withheld. Unsupported, repetitive, and low-value messages remain blocked.
+- **Track real proactive outcomes without double counting**: The generic outbound memory created by channel delivery is upgraded in place with proactive tags, every user-visible proactive action receives an Expression proposal, and replies attach to the most recently delivered expression instead of an older task report.
+- **Keep directives in the execution lane**: The daily-help scheduler uses only the latest conversational turn, does not revive older questions after a topic shift, and never repackages an explicit execution directive as a proactive check-in.
 - **Require information gain from ordinary thoughts**: The model now sees recent private conclusions and must contribute new evidence, a new grounded connection, a correction, a causal explanation, a decision-changing question, or an actionable conclusion; otherwise it emits `NO_THOUGHT` instead of paraphrasing an old concern.
 - **Let complex thoughts iterate without looping**: Same-topic and same-reasoning-operation passes are now allowed when a new grounded user/tool/web item or substantive state change advances the episode. Per-family evidence/state progress survives restart; elapsed time and repeated model guesses do not unlock another pass.
 - **Diversify reasoning instead of relabeling repetition**: Optional thoughts now pass a model-independent information-gain gate, rotate across causal analysis, counterexamples, comparison, synthesis, experiment design, prioritization, reframing, and other cognitive moves, and reject empty “I want to help/share” intentions. Relationship outreach and content-push families rest for 24 hours even during accelerated cognition, while explicit execution, task results, and threat warnings remain protected.
@@ -23,10 +30,14 @@
 - **Add Activation-first private cognition**: `primary` cognition now uses memory-trace activation, decay/fatigue/refractory state, unresolved tension, temporal incubation, cognitive workspaces, and natural silence before a private thought can emerge.
 - **Add bounded associative expansion**: `cognitiveTemperament` (`focused`, `balanced`, `expansive`) controls private associative breadth with lineage tracking; active troubleshooting converges automatically.
 - **Complete language-independent semantic routing**: Model-returned structured signals now drive intentions, code-change/verification evidence, local-evidence handling, preference direction, feedback adaptation, and cross-language topic/resolution links. User language is retained as a BCP-47 code when available.
-- **Generate user-facing background output in the user's language**: Startup greetings, autonomous-action permission prompts, task reports, and proactive quality review use the model's language instruction for languages outside the audited Chinese/English local templates.
+- **Generate user-facing background output in the user's language**: Autonomous-action permission prompts, task reports, and proactive quality review use the model's language instruction for languages outside the audited Chinese/English local templates.
 
 ### Fixes
 
+- **Rotate proactive help topics without lowering frequency**: Recently delivered project, commit, and technical topics rest for six hours when another grounded help candidate is available. The daily scheduler still has no count ceiling, and genuinely new evidence can surface immediately.
+- **Keep one complete memory per proactive delivery**: Long proactive messages no longer leave both a 300-character hook copy and a full executor copy in Ego. Startup also merges existing historical pairs so similarity and feedback logic see the real delivery count.
+- **Never label partial autonomous work as completed**: `partial` and `blocked` reports now remain failed/incomplete, completed-looking skeletons wait for meaningful report content, and legacy misclassified tasks are repaired only after a newer final result file has had a chance to replace them.
+- **Repair semantic quality labels consistently**: Permission, choice-menu, and future/meta-work rejection labels from different model phrasings now enter the same constrained rewrite path, while unsupported or fabricated claims remain non-repairable.
 - **Resolve explicitly named Soul work safely**: A user request that explicitly names `openclaw-soul` now resolves to the linked plugin checkout when no verified project root is available. It does not affect arbitrary project names.
 - **Reject false Git-Bash path fragments**: Ordinary workspace text such as `/src` and `/memory` can no longer become fake `/s` or `/m` drive candidates that block a valid self-improvement target.
 - **Keep recall private until it matures**: Raw memory recall no longer directly sends a message; it must pass Thought Pool, Attention, and normal Expression safeguards.

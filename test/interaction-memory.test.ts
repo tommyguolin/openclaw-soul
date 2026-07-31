@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { ThoughtService } from "../src/thought-service.js";
+import { createDefaultEgoState, saveEgoStore } from "../src/ego-store.js";
 
 test("interaction ingestion stores inbound and outbound text with provenance and deduplicates message IDs", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-interaction-"));
@@ -82,6 +83,39 @@ test("startup migration removes internal OpenAI transcripts but preserves real o
     const migrated = await (service as unknown as MigrationInternals).removeInternalModelInteractions(ego);
     assert.equal(migrated.memories.some((memory) => memory.content === "internal shadow JSON"), false);
     assert.equal(migrated.memories.some((memory) => memory.content === "real German reply"), true);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("startup migration merges truncated and full copies of one proactive outbound", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-proactive-memory-migration-"));
+  const storePath = path.join(directory, "ego.json");
+  try {
+    const now = Date.now();
+    const full = `A grounded proactive result follows. ${"verified evidence ".repeat(30)}`;
+    const ego = createDefaultEgoState();
+    ego.memories = [
+      {
+        id: "truncated", type: "interaction", content: full.slice(0, 300),
+        emotion: 0, valence: "neutral", importance: 0.5, timestamp: now,
+        tags: ["conversation", "outbound"],
+      },
+      {
+        id: "full", type: "interaction", content: full,
+        emotion: 0.5, valence: "positive", importance: 0.7, timestamp: now + 100,
+        tags: ["conversation", "outbound", "proactive", "proactive-check-in"],
+      },
+    ];
+    await saveEgoStore(storePath, { version: 3, ego, createdAt: now, updatedAt: now });
+    const service = new ThoughtService({ storePath });
+    type MigrationInternals = {
+      mergeDuplicateProactiveOutbounds(value: typeof ego): Promise<typeof ego>;
+    };
+    const migrated = await (service as unknown as MigrationInternals).mergeDuplicateProactiveOutbounds(ego);
+    assert.equal(migrated.memories.length, 1);
+    assert.equal(migrated.memories[0].id, "full");
+    assert.equal(migrated.memories[0].content, full);
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }

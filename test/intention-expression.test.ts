@@ -7,7 +7,11 @@ import { buildUserDirectiveIntention, isExplicitUserDirective } from "../src/int
 import { IntentionStore } from "../src/intention/store.js";
 import { ExpressionStore } from "../src/expression/store.js";
 import { ExpressionFeedbackStore } from "../src/expression/feedback-store.js";
-import { inferExpressionFeedback, inferNoReplyFeedback } from "../src/expression/feedback.js";
+import {
+  inferExpressionFeedback,
+  inferNoReplyFeedback,
+  summarizeProactiveHelpQuality,
+} from "../src/expression/feedback.js";
 import { ThoughtService } from "../src/thought-service.js";
 import { WorkHandoffStore } from "../src/handoff/store.js";
 
@@ -161,6 +165,44 @@ test("expression feedback keeps observations separate and no-reply neutral", asy
   const adapted = await store.load();
   assert.equal(adapted.policy.samples, 1);
   assert.equal(adapted.policy.minimumAgeMultiplier > 1, true);
+});
+
+test("seven-day proactive help quality separates useful, negative, engaged, and unknown outcomes", () => {
+  const now = Date.now();
+  const proposals = [
+    { id: "helpful", sourceType: "thought" as const, sourceId: "t1", content: "a", reason: "r",
+      status: "sent" as const, createdAt: now - 1_000, evaluatedAt: now - 1_000 },
+    { id: "negative", sourceType: "thought" as const, sourceId: "t2", content: "b", reason: "r",
+      status: "sent" as const, createdAt: now - 2_000, evaluatedAt: now - 2_000 },
+    { id: "engaged", sourceType: "task-result" as const, sourceId: "task", content: "c", reason: "r",
+      status: "sent" as const, createdAt: now - 3_000, evaluatedAt: now - 3_000 },
+    { id: "unknown", sourceType: "thought" as const, sourceId: "t4", content: "d", reason: "r",
+      status: "sent" as const, createdAt: now - 4_000, evaluatedAt: now - 4_000 },
+    { id: "old", sourceType: "thought" as const, sourceId: "t5", content: "e", reason: "r",
+      status: "sent" as const, createdAt: now - 8 * 24 * 60 * 60 * 1000 },
+  ];
+  const events = [
+    { id: "e1", proposalId: "helpful", observedAt: now, observations: ["explicit-positive" as const],
+      inference: { label: "useful" as const, confidence: 0.9, observations: ["explicit-positive" as const] } },
+    { id: "e2", proposalId: "negative", observedAt: now, observations: ["explicit-negative" as const],
+      inference: { label: "not-useful" as const, confidence: 0.9, observations: ["explicit-negative" as const] } },
+    { id: "e3", proposalId: "engaged", observedAt: now, observations: ["reply-related" as const],
+      inference: { label: "engaged" as const, confidence: 0.65, observations: ["reply-related" as const] } },
+    { id: "e4", proposalId: "unknown", observedAt: now, observations: ["no-reply-window" as const],
+      inference: { label: "unclear" as const, confidence: 0.15, observations: ["no-reply-window" as const] } },
+  ];
+  const summary = summarizeProactiveHelpQuality(proposals, events, now);
+  assert.deepEqual(summary, {
+    windowDays: 7,
+    sent: 4,
+    taskResults: 1,
+    confirmedHelpful: 1,
+    engaged: 1,
+    negative: 1,
+    unknown: 1,
+    confirmedHelpfulRate: 0.5,
+    feedbackCoverage: 0.75,
+  });
 });
 
 test("model semantics upgrade an earlier unknown-language feedback observation", async () => {

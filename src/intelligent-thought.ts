@@ -20,6 +20,7 @@ import { generateAdjacentContentIdeas, MEANINGLESS_QUERIES } from "./action-exec
 import { buildGoalPath, selectPrimaryGoal } from "./goal-system.js";
 import { describePersonalityProfile, describeRelationshipProfile } from "./relationship-profile.js";
 import { searchExternalMemories, formatMemoryContext } from "./openclaw-memory.js";
+import { contentTokens } from "./thought-emergence.js";
 
 const log = createSoulLogger("intelligent-thought");
 
@@ -196,7 +197,7 @@ const MAINTENANCE_SIGNAL_SPECS: MaintenanceSignalSpec[] = [
       /self-improvement|proactive|interaction|connection|understand me|主动|了解我|像人|更像人|更主动|更积极/i,
     ],
     behaviorPatterns: [
-      /(?:proactive-content-push|proactive-research|proactive-check-in|send-message(?!.*bond-deepen)).*(?:failed|irrelevant|no-response|expired)/i,
+      /(?:proactive-content-push|proactive-research|proactive-check-in|send-message(?!.*bond-deepen)).*(?:failed|irrelevant|expired)/i,
     ],
     goalHints: ["proactive", "active", "interaction", "human", "helpful", "connection", "understand", "improve"],
   },
@@ -636,6 +637,21 @@ function analyzeDesires(desires: Desire[]): DetectedThoughtOpportunity[] {
 
 const DAILY_HELP_MINIMUM_PER_DAY = 10;
 const DAILY_HELP_BASELINE_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const DAILY_HELP_TOPIC_REST_MS = 6 * 60 * 60 * 1000;
+
+function proactiveTopicAlreadyCovered(candidate: string, previous: string): boolean {
+  const commits = (text: string) => new Set(text.toLocaleLowerCase().match(/\b[0-9a-f]{7,40}\b/g) ?? []);
+  const candidateCommits = commits(candidate);
+  const previousCommits = commits(previous);
+  if ([...candidateCommits].some((commit) => previousCommits.has(commit))) return true;
+
+  const left = new Set(contentTokens(candidate));
+  const right = new Set(contentTokens(previous));
+  if (left.size === 0 || right.size === 0) return false;
+  let shared = 0;
+  for (const token of left) if (right.has(token)) shared += 1;
+  return shared >= 4 && shared / Math.min(left.size, right.size) >= 0.46;
+}
 
 function localDateKey(timestamp: number): string {
   const date = new Date(timestamp);
@@ -714,8 +730,19 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
     });
   }
 
+  const recentProactiveTopics = (ego.memories ?? []).filter((memory) =>
+    memory.type === "interaction"
+    && memory.tags.includes("outbound")
+    && memory.tags.includes("proactive")
+    && now - memory.timestamp <= DAILY_HELP_TOPIC_REST_MS);
   const usable = candidates
     .filter((candidate) => candidate.content.replace(/\s+/g, " ").trim().length >= 12)
+    .filter((candidate) => {
+      const hasNewEvidence = candidate.immediate && candidate.updatedAt > delivery.latestAt;
+      if (hasNewEvidence) return true;
+      return !recentProactiveTopics.some((memory) =>
+        proactiveTopicAlreadyCovered(candidate.content, memory.content));
+    })
     .sort((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, 14);
   if (usable.length === 0) return undefined;

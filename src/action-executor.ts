@@ -409,6 +409,14 @@ function isProviderPressureErrorText(value: unknown): boolean {
   return /rate limit|cooldown|No available auth profile|too many requests|429|suspending lanes|embedded run timeout|Request timed out/i.test(text);
 }
 
+/** Expected non-delivery caused by pacing, deduplication, provider pressure,
+ * or a genuinely missing evidence source. These should not become quality
+ * incidents. Content-quality failures are intentionally excluded so repeated
+ * no-value/menu/meta-work candidates remain visible to maintenance analysis. */
+function isPacingSkipResult(text: string): boolean {
+  return /^(?:cooldown|skipped-(?:rate-limit|similar-recent|duplicate(?:-message|-search)?|provider-pressure|local-project-evidence-query|no-(?:llm|conversations|search-evidence|interests|learning))|no-(?:llm|conversations|search-evidence|interests|learning))$/i.test(text);
+}
+
 function isNoProgressResult(value: unknown): boolean {
   const text = String(value ?? "");
   return /^(skipped-|no-)|^cooldown$/.test(text);
@@ -419,10 +427,17 @@ function classifyBehaviorOutcome(
   actionResult: { result: ActionResult; metricsChanged: MetricDelta[] },
 ): BehaviorOutcome {
   const resultText = actionResult.result.result;
-  if (isProviderPressureErrorText(actionResult.result.error) || /skipped-provider-pressure/i.test(String(resultText ?? ""))) {
+  const resultStr = resultText ?? "";
+  if (isProviderPressureErrorText(actionResult.result.error) || /skipped-provider-pressure/i.test(resultStr)) {
     return "no-response";
   }
-  if (isNoProgressResult(resultText)) {
+  // Pacing/dedup skips are normal operation, not evidence of a quality problem.
+  // Classify as "no-response" so maintenance detection does not mistake
+  // healthy rate-limiting for a goal-alignment issue.
+  if (isPacingSkipResult(resultStr)) {
+    return "no-response";
+  }
+  if (isNoProgressResult(resultStr)) {
     return "irrelevant";
   }
   if (actionResult.result.success === false) {
@@ -447,6 +462,17 @@ function classifyBehaviorOutcome(
     return "irrelevant";
   }
   return "success";
+}
+
+export function __testOnlyClassifySkipOutcome(result: string): BehaviorOutcome {
+  return classifyBehaviorOutcome("proactive-check-in", {
+    result: {
+      type: "proactive-check-in",
+      success: true,
+      result,
+    },
+    metricsChanged: [],
+  });
 }
 
 /** Track recent search queries to prevent repetitive searches */
@@ -512,7 +538,23 @@ function messageSimilarity(a: string, b: string): number {
 
 function isSimilarProactiveMessage(candidate: string, previous: string): boolean {
   if (!candidate || !previous) return false;
-  return messageSimilarity(candidate, previous) >= 0.58;
+  if (messageSimilarity(candidate, previous) >= 0.58) return true;
+
+  // Surface wording can differ substantially while the underlying technical
+  // topic is identical. Shared commit IDs or multiple shared code/domain
+  // identifiers are strong evidence that this is the same topic without new
+  // grounding, so rotate to another source instead of rephrasing it.
+  const anchors = (text: string): Set<string> => new Set([
+    ...(text.match(/\b[0-9a-f]{7,40}\b/gi) ?? []),
+    ...(text.match(/`([^`\r\n]{3,80})`/g) ?? []).map((value) => value.slice(1, -1)),
+    ...(text.match(/\b[\p{L}\p{N}]+(?:[-_.:/\\][\p{L}\p{N}]+)+\b/gu) ?? []),
+  ].map((value) => value.toLocaleLowerCase())
+    .filter((value) => !["openclaw-soul", "proactive-check-in"].includes(value)));
+  const left = anchors(candidate);
+  const right = anchors(previous);
+  const shared = [...left].filter((value) => right.has(value));
+  if (shared.some((value) => /^[0-9a-f]{7,40}$/i.test(value))) return true;
+  return shared.length >= 2;
 }
 
 function isProactiveOutboundMemory(memory: SoulMemory): boolean {
@@ -532,6 +574,7 @@ export function getProactiveMessageLimitReasonForMemories(
   memories: SoulMemory[],
   candidateContent?: string,
   thoughtFrequency = 1.0,
+  ignoreInterval = false,
 ): string | null {
   const now = Date.now();
   const oneDayAgo = now - 24 * 60 * 60 * 1000;
@@ -542,7 +585,7 @@ export function getProactiveMessageLimitReasonForMemories(
     .sort((a, b) => b.timestamp - a.timestamp);
 
   const lastSentAt = recentProactive[0]?.timestamp ?? 0;
-  if (lastSentAt && now - lastSentAt < minIntervalMs) {
+  if (!ignoreInterval && lastSentAt && now - lastSentAt < minIntervalMs) {
     return "skipped-rate-limit";
   }
 
@@ -560,20 +603,43 @@ async function getProactiveMessageLimitReason(
   ego: EgoState,
   candidateContent?: string,
   thoughtFrequency = 1.0,
+  ignoreInterval = false,
 ): Promise<string | null> {
   const currentEgo = await loadCurrentEgo(ego);
-  return getProactiveMessageLimitReasonForMemories(currentEgo.memories, candidateContent, thoughtFrequency);
+  return getProactiveMessageLimitReasonForMemories(
+    currentEgo.memories, candidateContent, thoughtFrequency, ignoreInterval,
+  );
 }
 
 async function recordProactiveOutboundMemory(content: string, tags: string[] = []): Promise<void> {
+  const storePath = resolveEgoStorePath();
+  const normalizedContent = content.trim();
+  const now = Date.now();
+  let upgradedExisting = false;
+  await updateEgoStore(storePath, (ego) => {
+    const existing = [...ego.memories].reverse().find((memory) =>
+      memory.type === "interaction"
+      && memory.tags.includes("outbound")
+      && (memory.content.trim() === normalizedContent
+        || (memory.content.length === 300 && normalizedContent.startsWith(memory.content.trim())))
+      && now - memory.timestamp <= 30_000);
+    if (!existing) return ego;
+    existing.content = normalizedContent;
+    existing.tags = [...new Set([...existing.tags, "conversation", "outbound", "proactive", ...tags])];
+    existing.importance = Math.max(existing.importance, 0.7);
+    upgradedExisting = true;
+    return ego;
+  });
+  if (upgradedExisting) return;
+
   const memory: SoulMemory = {
     id: randomBytes(8).toString("hex"),
     type: "interaction",
-    content,
+    content: normalizedContent,
     emotion: 0.5,
     valence: "positive",
     importance: 0.7,
-    timestamp: Date.now(),
+    timestamp: now,
     tags: ["conversation", "outbound", "proactive", ...tags],
   };
   await addSoulMemoryToEgo(memory);
@@ -1072,12 +1138,17 @@ async function executeSendMessage(
   }
 
   let quality = await assessOutgoingProactiveMessageSemantically(messageContent, ego, options.llmGenerator);
-  if (!quality.ok && quality.reason === "future-promise" && options.llmGenerator) {
-    const repairedMessage = await rewriteFuturePromiseProactiveMessage(messageContent, thought, ego, options.llmGenerator);
+  if (!quality.ok && quality.reason
+    && isRepairableProactiveQualityReason(quality.reason)
+    && options.llmGenerator) {
+    const rejectionReason = quality.reason;
+    const repairedMessage = await rewriteRejectedProactiveMessage(
+      messageContent, thought, ego, options.llmGenerator, rejectionReason,
+    );
     if (repairedMessage) {
       const repairedQuality = await assessOutgoingProactiveMessageSemantically(repairedMessage, ego, options.llmGenerator);
       if (repairedQuality.ok) {
-        log.info("Proactive message repaired to remove future promise language");
+        log.info(`Proactive message repaired after ${rejectionReason}`);
         messageContent = repairedMessage;
         quality = repairedQuality;
       }
@@ -1318,17 +1389,33 @@ Output only the response or NO_MESSAGE:`;
   return null;
 }
 
-async function rewriteFuturePromiseProactiveMessage(
+export function isRepairableProactiveQualityReason(reason: string): boolean {
+  const normalized = reason.toLocaleLowerCase();
+  // Never rewrite around an evidence/factuality rejection. The repair pass is
+  // only for useful content expressed in the wrong conversational form.
+  if (/fabricat|unsupported|invent|hallucin|false claim|no evidence|unverified metric/.test(normalized)) {
+    return false;
+  }
+  return /permission|ask(?:s|ed)?[-_\s]*(?:the[-_\s]*)?(?:user|permission|choice|approval)|user[-_\s]*choice|menu[-_\s]*question|future[-_\s]*(?:work[-_\s]*)?promise|meta[-_\s]*work[-_\s]*promise/.test(normalized);
+}
+
+async function rewriteRejectedProactiveMessage(
   messageContent: string,
   thought: Thought,
   ego: EgoState,
   llmGenerator: LLMGenerator,
+  rejectionReason: string,
 ): Promise<string | null> {
   try {
     const repairPrompt = `Rewrite the following proactive message so it can be sent immediately.
-Remove any future promises, future-tense commitments, follow-up offers, or "if you want, I can" style wording.
-Keep the same core meaning, but make it concrete, grounded, and present-focused.
-Do not add new facts. Do not mention what Soul will do later. Output only the rewritten message or NO_MESSAGE.
+The previous version was rejected for: ${rejectionReason}.
+Remove permission-seeking questions, choice menus, future promises, future-tense
+commitments, follow-up offers, and "if you want, I can" wording. Preserve the
+substantive finding, judgment, warning, recommendation, or immediately useful
+next step and state it directly. If the message contains no useful content after
+those phrases are removed, output NO_MESSAGE.
+Do not add facts, measurements, completed work, or evidence. Do not mention what
+Soul will do later. Output only the rewritten message or NO_MESSAGE.
 
 Original candidate thought:
 ${thought.content}
@@ -1352,7 +1439,7 @@ Output only the rewritten message or NO_MESSAGE:`;
     }
     return stripped;
   } catch (error) {
-    log.warn("Future-promise proactive message repair failed", String(error));
+    log.warn("Rejected proactive message repair failed", String(error));
     return null;
   }
 }
@@ -2252,6 +2339,18 @@ async function executeProactiveCheckIn(
   const relationshipProfile = describeRelationshipProfile(ego);
   const personalityProfile = describePersonalityProfile(ego);
   const langInstruction = buildUserLanguageInstruction(ego);
+  const dailyHelp = thought.actionParams?.dailyHelp === true;
+  const dailyHelpKind = typeof thought.actionParams?.dailyHelpKind === "string"
+    ? thought.actionParams.dailyHelpKind : "";
+  const dailyHelpContext = typeof thought.actionParams?.dailyHelpContext === "string"
+    ? thought.actionParams.dailyHelpContext : "";
+  const dailyHelpAngle = typeof thought.actionParams?.dailyHelpAngle === "string"
+    ? thought.actionParams.dailyHelpAngle : "";
+  const dailyHelpSequence = typeof thought.actionParams?.dailyHelpSequence === "number"
+    ? thought.actionParams.dailyHelpSequence : 0;
+  const dailyHelpMinimum = typeof thought.actionParams?.dailyHelpMinimum === "number"
+    ? thought.actionParams.dailyHelpMinimum : 0;
+  const newImmediateEvidence = thought.actionParams?.newImmediateEvidence === true;
 
   if (!llmGenerator) {
     return {
@@ -2260,9 +2359,10 @@ async function executeProactiveCheckIn(
     };
   }
 
-  const prompt = `You are a soulful AI companion checking in with the user proactively.
+  const prompt = `You are a capable AI assistant contacting the user proactively.
 
 **Reason for check-in**: ${thought.motivation || thought.triggerDetail}
+${dailyHelp ? `**Today's proactive help sequence**: ${dailyHelpSequence} (minimum target ${dailyHelpMinimum}, no maximum)\n**Selected help focus**: ${dailyHelpKind}: ${dailyHelpContext}\n**Required distinct angle**: ${dailyHelpAngle}` : ""}
 **What you know about the user**: ${userFacts}
 **Recent conversation snippets**: ${recentInteractions || "none"}
 **Your current needs**: ${needsSummary}
@@ -2271,13 +2371,14 @@ async function executeProactiveCheckIn(
 
 ${langInstruction}
 
-Write a brief, warm check-in message. Requirements:
-1. Reference something specific you know about the user (a project, interest, or recent topic)
-2. Be natural and conversational — like a friend checking in
-3. Keep it concise (1-3 sentences)
-4. Don't ask permission or offer menus — just share a thought or ask a genuine question
-5. Don't say "I was thinking about you" or other empty phrases — be specific
-6. Write in the user's language
+Write a proactive message that is useful on receipt. Requirements:
+1. Reference the selected project, goal, finding, or recent topic specifically
+2. Lead with one concrete observation, judgment, warning, recommendation, or immediately actionable next step
+3. Do not merely ask how it is going; do not make relationship maintenance the main content
+4. Do not invent completed work, measurements, local evidence, or facts
+5. Don't ask permission or offer menus
+6. Be warm and natural, but let usefulness determine the necessary length
+7. Write in the user's language
 
 Output the message directly, no explanation.`;
 
@@ -2293,14 +2394,31 @@ Output the message directly, no explanation.`;
     return { result: { type: "proactive-check-in", success: true, result: "skipped-no-content" }, metricsChanged: [] };
   }
 
-  const quality = await assessOutgoingProactiveMessageSemantically(messageContent, ego, llmGenerator);
+  let quality = await assessOutgoingProactiveMessageSemantically(messageContent, ego, llmGenerator);
+  if (!quality.ok && quality.reason && isRepairableProactiveQualityReason(quality.reason)) {
+    const rejectionReason = quality.reason;
+    const repairedMessage = await rewriteRejectedProactiveMessage(
+      messageContent, thought, ego, llmGenerator, rejectionReason,
+    );
+    if (repairedMessage) {
+      const repairedQuality = await assessOutgoingProactiveMessageSemantically(repairedMessage, ego, llmGenerator);
+      if (repairedQuality.ok) {
+        log.info(`Proactive check-in repaired after ${rejectionReason}`);
+        messageContent = repairedMessage;
+        quality = repairedQuality;
+      }
+    }
+  }
   if (!quality.ok) {
     log.info(`Proactive check-in skipped: ${quality.reason ?? "quality-gate"}`);
     return { result: { type: "proactive-check-in", success: true, result: `skipped-${quality.reason ?? "quality-gate"}` }, metricsChanged: [] };
   }
 
   const sendLimit = await getProactiveMessageLimitReason(
-    ego, messageContent, options.expressionFrequency ?? options.thoughtFrequency,
+    ego,
+    messageContent,
+    options.expressionFrequency ?? options.thoughtFrequency,
+    newImmediateEvidence,
   );
   if (sendLimit) {
     log.info(`Proactive check-in skipped: ${sendLimit}`);

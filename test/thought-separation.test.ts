@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { assessOutgoingProactiveMessage, getActionCooldownState, getProactiveMessageLimitReasonForMemories, isLocalProjectEvidenceQuery, markActionExecuted } from "../src/action-executor.js";
+import { __testOnlyClassifySkipOutcome, assessOutgoingProactiveMessage, getActionCooldownState, getProactiveMessageLimitReasonForMemories, isLocalProjectEvidenceQuery, isRepairableProactiveQualityReason, markActionExecuted } from "../src/action-executor.js";
 import { createDefaultEgoState, saveEgoStore } from "../src/ego-store.js";
 import { buildMaintenanceBacklog, collectKnownLocalEvidenceTargets, detectMaintenanceOpportunities, detectThoughtOpportunities, generateIntelligentThought, getActionForOpportunity, type DetectedThoughtOpportunity } from "../src/intelligent-thought.js";
 import { ThoughtService } from "../src/thought-service.js";
@@ -23,6 +23,15 @@ function context(inputEgo?: ReturnType<typeof createDefaultEgoState>): ThoughtGe
     status: "active",
     createdAt: Date.now(),
     updatedAt: Date.now(),
+  });
+  if (!inputEgo) ego.behaviorLog.push({
+    id: "failed-subagent-signal",
+    actionType: "subagent-improve",
+    thoughtType: "self-improvement-monitor",
+    hourOfDay: 12,
+    urgentNeeds: ["security"],
+    outcome: "failed",
+    timestamp: Date.now() - 3 * 60 * 60 * 1000,
   });
   return {
     ego,
@@ -130,6 +139,16 @@ test("legacy verified report fixes migrate into convergence without domain metad
 
 test("goal progress remains background motivation rather than a thought stimulus", () => {
   const ego = createDefaultEgoState();
+  ego.memories.push({
+    id: "recent-proactive",
+    type: "interaction",
+    content: "A concrete proactive recommendation was just delivered.",
+    emotion: 0,
+    valence: "neutral",
+    importance: 0.6,
+    timestamp: Date.now(),
+    tags: ["conversation", "outbound", "proactive"],
+  });
   ego.goals.push({
     id: "trust", title: "Build Trust", description: "Build a durable relationship",
     progress: 68, status: "active", createdAt: Date.now(), updatedAt: Date.now(),
@@ -212,7 +231,7 @@ test("expression frequency can preserve production pacing during accelerated cog
   );
 });
 
-test("low thoughtFrequency startup greeting uses observation-mode cooldown", async () => {
+test("startup remains silent even in accelerated observation mode", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-startup-greeting-"));
   try {
     const storePath = path.join(directory, "ego.json");
@@ -230,33 +249,31 @@ test("low thoughtFrequency startup greeting uses observation-mode cooldown", asy
     ego.lastStartupGreetingAt = Date.now() - 45 * 60 * 1000;
     type StartupInternals = { sendStartupGreeting(ego: EgoState): Promise<void> };
     await (service as unknown as StartupInternals).sendStartupGreeting(ego);
-    assert.equal(sent.length, 1);
-    assert.match(sent[0], /测试观察模式/);
+    assert.equal(sent.length, 0);
+    assert.equal((await service.getEgoState()).lastStartupGreetingAt, null);
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
 });
 
-test("startup greeting hides Soul's internal default goals", () => {
-  const service = new ThoughtService();
-  const ego = createDefaultEgoState();
-  type StartupInternals = {
-    buildStartupFocusLine(ego: EgoState, lang: "zh" | "en"): string;
-  };
-  const internals = service as unknown as StartupInternals;
-
-  assert.equal(internals.buildStartupFocusLine(ego, "zh"), "");
-
-  ego.goals.push({
-    id: "goal-user-project",
-    title: "完成 Soul 项目优化",
-    description: "改善念头机制",
-    progress: 0.2,
-    status: "active",
-    createdAt: Date.now(),
-    updatedAt: Date.now() + 1,
+test("startup remains silent with a concrete recent user focus", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-startup-focus-"));
+  const sent: string[] = [];
+  const service = new ThoughtService({
+    storePath: path.join(directory, "ego.json"),
+    proactiveChannel: "feishu",
+    proactiveTarget: "ou_test",
+    sendMessage: async ({ content }) => { sent.push(content); },
   });
-  assert.match(internals.buildStartupFocusLine(ego, "zh"), /完成 Soul 项目优化/);
+  const ego = createDefaultEgoState();
+  ego.recentUserMessages = ["请继续优化 Soul 的主动帮助质量"];
+  type StartupInternals = { sendStartupGreeting(ego: EgoState): Promise<void> };
+  try {
+    await (service as unknown as StartupInternals).sendStartupGreeting(ego);
+    assert.equal(sent.length, 0);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("active inbound conversation defers the Soul background cycle for two minutes", async () => {
@@ -521,17 +538,65 @@ test("generic opportunity families receive longer cooldowns", () => {
   assert.deepEqual(internals.filterSuppressedOpportunities([{ ...push, triggerDetail: "another generic push" }]), []);
 });
 
-test("meaningful bond-deepen absence routes to a gated proactive message", () => {
+test("daily help routes concrete user context to proactive check-in", () => {
   const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.userFacts.push({
+    id: "project",
+    category: "project",
+    content: "Improve openclaw-soul proactive assistance with evidence-backed messages",
+    confidence: 0.95,
+    source: "explicit",
+    firstMentionedAt: now,
+    updatedAt: now,
+    timesConfirmed: 1,
+  });
   const ctx = context(ego);
   const opportunities = detectThoughtOpportunities({
     ...ctx,
     timeSinceLastInteraction: 45 * 60 * 1000,
     currentHour: 15,
   });
-  const bond = opportunities.find((opportunity) => opportunity.type === "bond-deepen");
-  assert.equal(bond?.suggestedAction, "send-message");
-  assert.equal(bond && getActionForOpportunity(bond, ego).actionType, "send-message");
+  const help = opportunities.find((opportunity) => opportunity.type === "help-offer");
+  assert.equal(help?.suggestedAction, "proactive-check-in");
+  assert.equal(help?.actionParams?.dailyHelp, true);
+  assert.equal(help && getActionForOpportunity(help, ego).actionType, "proactive-check-in");
+});
+
+test("daily help rotates away from a recently covered topic without limiting total outreach", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.goals = [];
+  ego.activeTasks = [];
+  ego.userFacts = [
+    {
+      id: "covered", category: "project",
+      content: "Commit bd1d7cd fixes the goal-alignment false-positive maintenance loop",
+      confidence: 0.95, source: "explicit", firstMentionedAt: now - 24 * 60 * 60 * 1000,
+      updatedAt: now - 8 * 60 * 60 * 1000, timesConfirmed: 1,
+    },
+    {
+      id: "alternate", category: "project",
+      content: "Build GUI regression coverage for the storage dashboard release",
+      confidence: 0.95, source: "explicit", firstMentionedAt: now - 24 * 60 * 60 * 1000,
+      updatedAt: now - 7 * 60 * 60 * 1000, timesConfirmed: 1,
+    },
+  ];
+  ego.memories = [{
+    id: "recent-covered-topic", type: "interaction",
+    content: "The bd1d7cd goal-alignment false-positive loop was fixed and verified.",
+    emotion: 0.5, valence: "positive", importance: 0.7,
+    timestamp: now - 3 * 60 * 60 * 1000,
+    tags: ["conversation", "outbound", "proactive", "proactive-check-in"],
+  }];
+  const opportunities = detectThoughtOpportunities({
+    ...context(ego),
+    timeSinceLastInteraction: 3 * 60 * 60 * 1000,
+  });
+  const help = opportunities.find((item) => item.type === "help-offer");
+  assert.ok(help);
+  assert.match(String(help?.actionParams?.dailyHelpContext), /GUI regression coverage/);
+  assert.doesNotMatch(String(help?.actionParams?.dailyHelpContext), /bd1d7cd|goal-alignment/);
 });
 
 test("a stalled research lane yields to a useful proactive message", () => {
@@ -574,6 +639,103 @@ test("external discovery gets a turn when no grounded discovery happened recentl
   };
   const internals = service as unknown as SelectionInternals;
   assert.equal(internals.selectBestOpportunity([message, research], ego), research);
+});
+
+test("proactive check-ins repair permission questions, keep one memory, and track feedback", async () => {
+  const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-check-in-repair-"));
+  const originalStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = stateDir;
+  const storePath = path.join(stateDir, "soul", "ego.json");
+  const sent: string[] = [];
+  try {
+    const service = new ThoughtService({
+      storePath,
+      cognitionMode: "primary",
+      expressionPolicy: "observe",
+      proactiveChannel: "feishu",
+      proactiveTarget: "ou_test",
+      sendMessage: async ({ content }) => {
+        sent.push(content);
+      },
+    });
+    type ServiceInternals = {
+      actionLLMGenerator?: (prompt: string) => Promise<string>;
+      executeThoughtAction(thought: Thought, ego: EgoState): Promise<unknown>;
+    };
+    const internals = service as unknown as ServiceInternals;
+    const repairedCheckIn = `当前最有价值的一步是先核对自治任务的完整完成率，并把超时、虚假重试和 partial 丢失分别计数。
+
+具体记录每次任务的启动时间、最终报告状态、验证结果和失败阶段；只有明确完成验证的任务进入成功分子，partial 和 blocked 都保留证据但计为未完成。这样可以直接看出问题发生在任务选择、执行、报告生成或者重启验证环节。${"补充验证证据。".repeat(24)}`;
+    internals.actionLLMGenerator = async (prompt: string): Promise<string> => {
+      if (prompt.includes("Rewrite the following proactive message")) {
+        return repairedCheckIn;
+      }
+      if (prompt.includes("Evaluate this proposed proactive message")) {
+        return JSON.stringify({ ok: true, reason: "none" });
+      }
+      return "要不要我先帮你核对自治任务的完整完成率，还是先分析超时原因？";
+    };
+    const ego = await service.getEgoState();
+    const thought: Thought = {
+      id: "repairable-check-in",
+      type: "help-offer",
+      content: "自治任务可靠性需要一个可验证的下一步。",
+      trigger: "opportunity",
+      source: "scheduled",
+      triggerDetail: "daily proactive help",
+      motivation: "Give the user a concrete reliability check",
+      targetMetrics: [],
+      priority: 90,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      executed: false,
+      relatedNeeds: ["meaning"],
+      actionType: "proactive-check-in",
+      actionParams: { dailyHelp: true },
+    };
+
+    await internals.executeThoughtAction(thought, ego);
+    assert.equal(sent.length, 1);
+    assert(sent[0].length > 300);
+    assert.doesNotMatch(sent[0], /要不要|还是/);
+
+    const updated = await service.getEgoState();
+    const matching = updated.memories.filter((memory) =>
+      memory.type === "interaction" && memory.tags.includes("outbound")
+      && memory.content === sent[0]);
+    assert.equal(matching.length, 1);
+    assert.equal(matching[0].tags.includes("proactive"), true);
+    assert.equal(matching[0].tags.includes("proactive-check-in"), true);
+
+    const expressionFile = JSON.parse(await fs.promises.readFile(
+      path.join(stateDir, "soul", "expression-proposals.json"), "utf8",
+    )) as { proposals: Array<{ id: string; status: string; sourceType: string; content: string }> };
+    const proposal = expressionFile.proposals.find((item) => item.content === sent[0]);
+    assert.ok(proposal);
+    assert.equal(proposal?.status, "sent");
+    assert.equal(proposal?.sourceType, "thought");
+
+    await service.recordInteractionWithText({
+      type: "inbound",
+      text: "这个完整完成率指标很有用，谢谢。",
+      channel: "feishu",
+      messageId: "reply-to-check-in",
+    });
+    const feedbackFile = JSON.parse(await fs.promises.readFile(
+      path.join(stateDir, "soul", "expression-feedback.json"), "utf8",
+    )) as { events: Array<{ proposalId: string; inference: { label: string } }> };
+    const feedback = feedbackFile.events.find((item) => item.proposalId === proposal?.id);
+    assert.ok(feedback);
+    assert.equal(feedback?.inference.label, "useful");
+  } finally {
+    const originalNow = Date.now;
+    Date.now = () => originalNow() - 24 * 60 * 60 * 1000;
+    markActionExecuted("proactive-check-in");
+    Date.now = originalNow;
+    if (originalStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = originalStateDir;
+    await fs.promises.rm(stateDir, { recursive: true, force: true });
+  }
 });
 
 test("a recent grounded discovery lets a higher-priority proactive message win", () => {
@@ -1019,6 +1181,38 @@ test("proactive content push pauses while a recent local-evidence miss is unreso
   assert.equal(opportunities.some((item) => item.suggestedAction === "proactive-content-push"), false);
 });
 
+test("permission-style semantic rejection labels share one repair category", () => {
+  for (const reason of [
+    "permission-menu-question",
+    "asks-question-and-permission",
+    "asks-permission",
+    "asks-user-choice",
+    "permission-ask",
+    "future-work-promise",
+    "meta-work-promise",
+  ]) {
+    assert.equal(isRepairableProactiveQualityReason(reason), true, reason);
+  }
+  assert.equal(
+    isRepairableProactiveQualityReason("fabricated metrics and implicitly asks approval"),
+    false,
+  );
+  assert.equal(isRepairableProactiveQualityReason("unsupported-local-evidence-speculation"), false);
+  assert.equal(isRepairableProactiveQualityReason("short-stable-label"), false);
+});
+
+test("quality skips remain visible while pacing and missing-evidence skips stay neutral", () => {
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-rate-limit"), "no-response");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-similar-recent"), "no-response");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-no-search-evidence"), "no-response");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-provider-pressure"), "no-response");
+
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-quality-gate"), "irrelevant");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-no-value"), "irrelevant");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-meta-work-promise"), "irrelevant");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-permission-menu-question"), "irrelevant");
+});
+
 test("goal-alignment maintenance coexists with proactive content discovery", () => {
   const ego = createDefaultEgoState();
   const now = Date.now();
@@ -1052,14 +1246,76 @@ test("goal-alignment maintenance coexists with proactive content discovery", () 
     updatedAt: now - 24 * 60 * 60 * 1000,
     timesConfirmed: 1,
   });
+  ego.behaviorLog.push({
+    id: "failed-proactive-help",
+    actionType: "proactive-content-push",
+    thoughtType: "opportunity-detected",
+    hourOfDay: 12,
+    urgentNeeds: [],
+    outcome: "irrelevant",
+    timestamp: now - 30 * 60 * 1000,
+  });
 
   const maintenance = buildMaintenanceBacklog(ego);
   assert.equal(maintenance[0]?.domain, "goal-alignment");
   assert(maintenance[0] && maintenance[0].score >= 60);
+  assert.match(maintenance[0]?.userBenefit ?? "", /user receives/i);
+  assert((maintenance[0]?.acceptanceCriteria.length ?? 0) >= 2);
 
   const opportunities = detectThoughtOpportunities(context(ego));
   assert.equal(opportunities.some((item) => item.suggestedAction === "proactive-content-push"), true);
-  assert(detectMaintenanceOpportunities(context(ego)).some((item) => item.type === "self-improvement-monitor"));
+  const maintenanceOpportunity = detectMaintenanceOpportunities(context(ego))
+    .find((item) => item.type === "self-improvement-monitor");
+  assert(maintenanceOpportunity);
+  assert.match(String(maintenanceOpportunity.actionParams?.maintenanceUserBenefit), /user receives/i);
+  assert(Array.isArray(maintenanceOpportunity.actionParams?.acceptanceCriteria));
+});
+
+test("goal-alignment ignores generic send-message replay noise", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  for (const need of Object.values(ego.needs)) {
+    need.current = need.ideal;
+  }
+  ego.goals = [];
+  ego.userPreferences = [];
+  ego.userFacts = [];
+  ego.activeTasks = [];
+  ego.behaviorLog = [{
+    id: "generic-send-message",
+    actionType: "send-message",
+    thoughtType: "conversation-replay",
+    hourOfDay: 12,
+    urgentNeeds: [],
+    outcome: "success",
+    timestamp: now - 5 * 60 * 1000,
+  }];
+
+  const maintenance = buildMaintenanceBacklog(ego);
+  assert.equal(maintenance.some((item) => item.domain === "goal-alignment"), false);
+});
+
+test("legacy maintenance backlog cannot bypass user-benefit and acceptance gates", () => {
+  const ego = createDefaultEgoState();
+  ego.goals = [];
+  ego.userPreferences = [];
+  ego.userFacts = [];
+  ego.behaviorLog = [];
+  ego.activeTasks = [];
+  ego.mentalContext.maintenanceBacklog = [{
+    domain: "goal-alignment",
+    label: "Legacy alignment",
+    objective: "Keep improving",
+    nextStep: "Pick something",
+    preferredAction: "subagent-improve",
+    score: 90,
+    evidence: ["old scheduler state"],
+    alignedGoals: ["Self-Improve"],
+    alignmentSummary: "legacy",
+    lastSeenAt: Date.now(),
+  } as any];
+
+  assert.equal(buildMaintenanceBacklog(ego).length, 0);
 });
 
 test("local-evidence missing state suppresses relationship and generic learning nudges", () => {
@@ -1154,7 +1410,8 @@ test("local-evidence missing block persists until a newer inbound turn", () => {
     ...context(ego),
     timeSinceLastInteraction: 45 * 60 * 1000,
   });
-  assert(released.some((item) => item.type === "bond-deepen"));
+  assert(released.some((item) =>
+    item.type === "help-offer" && item.suggestedAction === "proactive-check-in"));
 });
 
 test("known local evidence target releases the broad missing-evidence silence", () => {
@@ -1359,6 +1616,16 @@ test("proactive messaging has no daily count limit and remains frequency-paced",
   assert.equal(
     getProactiveMessageLimitReasonForMemories(memories, "Another useful proactive update.", 0.5),
     "skipped-rate-limit",
+  );
+  memories[0].timestamp = now - 3 * 60 * 60 * 1000;
+  memories[0].content = "Commit bd1d7cd fixed the `goal-alignment` false-positive loop in `intelligent-thought.ts`.";
+  assert.equal(
+    getProactiveMessageLimitReasonForMemories(
+      memories,
+      "A different experiment around `goal-alignment` in `intelligent-thought.ts` follows from bd1d7cd.",
+      0.5,
+    ),
+    "skipped-similar-recent",
   );
 });
 

@@ -33,10 +33,10 @@ Multiplier for how often Soul generates thoughts and attempts actions. By
 default it also controls proactive message pacing for backward compatibility.
 Set `expressionFrequency` separately when you want accelerated cognition without
 accelerated user-visible messages. Values below `0.5` enter observation-test
-mode: thought budgets are higher, action cooldowns are shorter, and startup
-greetings can repeat after about 30 minutes. Topic-family rest is deliberately
-not shortened: relationship outreach and proactive content retain a 24-hour
-cognitive cooldown so accelerated tests do not train or hide obsessive loops.
+mode: thought budgets are higher and action cooldowns are shorter. Gateway
+startup remains silent until Soul has grounded user value. Optional content
+discovery retains topic-family rest; the proactive-help baseline is separately
+driven by delivered messages and fresh evidence.
 
 | Value | Behavior |
 |-------|----------|
@@ -54,7 +54,8 @@ cognitive cooldown so accelerated tests do not train or hide obsessive loops.
 | **Command** | `openclaw config set plugins.entries.soul.config.expressionFrequency 1.0` |
 
 Controls the minimum interval between ordinary user-visible proactive messages.
-Task-result delivery and startup greetings follow their own rules.
+Task-result delivery follows its own rules. Gateway startup does not emit an
+availability greeting.
 This is the recommended testing configuration:
 
 ```bash
@@ -114,7 +115,7 @@ Controls the gradual Activation Layer rollout.
 - `legacy` keeps current production behavior and creates no Activation Observer files.
 - `observe` additionally records which memories become active and which enter a cognitive workspace. It makes no LLM calls, writes no Thought Pool candidates, sends no messages, executes no actions, and does not change Ego thought metrics.
 - `shadow` lets eligible workspaces call the private shadow LLM lane. Generated thoughts are written to the cognitive journal and the isolated `thought-pool-v31-shadow.json` experiment store; they do not enter the real Thought Pool, normal Attention/Expression, messages, actions, or Ego thought metrics. Workspaces that fail the pre-generation activation test make no model call.
-- `primary` makes Activation/Workspace the source of ordinary private thoughts. The Opportunity Detector remains responsible for explicit tasks and actionable intentions. Activation candidates use the real Thought Pool v3.1 path; Attention remains private, expression still passes all existing value/factuality/deduplication/timing/channel gates, and Activation-origin proactive expression is additionally limited to at most one sent item per 24 hours.
+- `primary` makes Activation/Workspace the source of ordinary private thoughts. The Opportunity Detector remains responsible for explicit tasks and actionable intentions. Activation candidates use the real Thought Pool v3.1 path; Attention remains private, and expression still passes all existing value, factuality, deduplication, timing, and channel gates. There is no separate once-per-day Activation expression cap.
 
 Observer state is stored in `~/.openclaw/soul/activation-state.json`; compact cycle traces are appended to `~/.openclaw/soul/cognitive-cycles.jsonl`. Return the option to `legacy` to disable the new path immediately.
 
@@ -156,7 +157,7 @@ Controls feedback for proactive Expression Proposals and requires `cognitionMode
 - `observe` records objective observations separately from inferred feedback, but does not alter expression decisions.
 - `adaptive` applies only high-confidence explicit feedback to the minimum expression age, interruption cost, and value threshold. It cannot alter memory activation, private thought emergence, factual evidence requirements, or action permissions.
 
-A missing reply window is stored as `no-reply-window` with an `unclear` inference and does not count as negative feedback. Feedback state is stored in `~/.openclaw/soul/expression-feedback.json`. Set the option back to `legacy` for an immediate policy rollback.
+A missing reply window is stored as `no-reply-window` with an `unclear` inference and does not count as negative feedback. Feedback state is stored in `~/.openclaw/soul/expression-feedback.json`. In primary mode with `expressionPolicy=observe` or `adaptive`, Soul logs a rolling seven-day proactive-help summary with sent, confirmed-helpful, engaged, negative, unknown, and feedback-coverage counts. Set the option back to `legacy` for an immediate policy rollback.
 
 ### `proactiveMessaging`
 
@@ -168,14 +169,20 @@ A missing reply window is stored as `no-reply-window` with an `unclear` inferenc
 
 Whether Soul can send you messages proactively. When `false`, Soul still thinks, learns, and remembers — it just doesn't send messages. Useful if you want Soul's memory and context injection without the proactive outreach.
 
-After every inbound message, Soul enforces a five-minute active-conversation
+After every inbound message, Soul enforces a two-minute active-conversation
 quiet period. During this window its background cycle, private LLM calls, and
 proactive messages are deferred; normal assistant replies are unaffected.
 
-There is no daily message quota or once-per-day expression cap. When proactive
-messaging is enabled, delivery is paced only by `thoughtFrequency` and still
-requires a non-duplicative, useful, safe message outside the active-conversation
-quiet period.
+There is no daily message quota or once-per-day expression cap. Soul maintains
+a roughly two-hour grounded-help baseline (about twelve opportunities per full
+day, so the daily minimum is not dependent on one narrow time window). New task
+results and grounded findings may trigger additional contact without waiting
+for that baseline. Failed or quality-rejected attempts do not count as delivered
+help. Every outbound message must still be non-duplicative, useful, factually
+supported, safe, and outside the active-conversation quiet period.
+When multiple grounded topics are available, a topic delivered in the previous
+six hours rests so another project or need can receive attention. This is topic
+rotation, not a message quota: new evidence can bypass the rest immediately.
 
 ### Codex conversation and project-continuity permission
 

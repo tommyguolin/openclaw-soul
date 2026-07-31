@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createDefaultEgoState, saveEgoStore } from "../src/ego-store.js";
+import { createDefaultEgoState, loadEgoStore, saveEgoStore } from "../src/ego-store.js";
 
 test("pollActiveTasks accepts a final Chinese report", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-chinese-report-"));
@@ -421,6 +421,60 @@ Re-read the result file once the child finishes flushing the final report.`,
   }
 });
 
+test("pollActiveTasks repairs legacy completed tasks whose report is partial", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-partial-status-reconcile-"));
+  try {
+    const { pollActiveTasks } = await import(`../src/autonomous-actions.js?partial-reconcile=${Date.now()}`);
+    const storePath = path.join(directory, "ego.json");
+    const now = Date.now();
+    const ego = createDefaultEgoState();
+    ego.activeTasks = [{
+      id: "legacy-partial-completed",
+      title: "不完整任务",
+      description: "不允许 partial 冒充 completed",
+      status: "completed",
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+      completedAt: now - 5_000,
+      sourceThoughtId: "poll-test",
+      steps: [],
+      result: `Status: partial
+
+## Outcome
+定位到了一个问题，但修改和验证尚未完成。
+
+## Changes
+Pending.
+
+## Verification
+Pending.`,
+      requiresWritePermission: true,
+      resultDelivered: true,
+    }] as any;
+    await saveEgoStore(storePath, { version: 3, ego, createdAt: now, updatedAt: now });
+
+    const newlyCompleted = await pollActiveTasks(storePath, { now: () => now });
+    assert.equal(newlyCompleted.length, 0);
+    const updated = await loadEgoStore(storePath);
+    assert.equal(updated.ego.activeTasks[0].status, "failed");
+    assert.match(updated.ego.activeTasks[0].result ?? "", /^Status: partial/m);
+    assert.equal(updated.ego.activeTasks[0].resultDelivered, true);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("partial and blocked reports preserve evidence but never count as completed", async () => {
+  const { __testOnlyReportStatusToTaskStatus } = await import(
+    `../src/autonomous-actions.js?report-status=${Date.now()}`
+  );
+  assert.equal(__testOnlyReportStatusToTaskStatus("Status: completed\n\n## Outcome\nDone"), "completed");
+  assert.equal(__testOnlyReportStatusToTaskStatus("Status: awaiting-restart\n\n## Outcome\nVerified"), "awaiting-restart");
+  assert.equal(__testOnlyReportStatusToTaskStatus("Status: partial\n\n## Outcome\nUseful evidence"), "failed");
+  assert.equal(__testOnlyReportStatusToTaskStatus("Status: blocked\n\n## Outcome\nDependency missing"), "failed");
+  assert.equal(__testOnlyReportStatusToTaskStatus("Status: failed\n\n## Outcome\nFailed"), "failed");
+});
+
 test("pollActiveTasks never treats an ordinary multi-section document as a final report", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-ordinary-document-"));
   try {
@@ -674,7 +728,7 @@ test("successful subagent runs with only skeleton output are downgraded to parti
       success: true,
       output: `Status: completed\n\n## Outcome\nAutonomous work has started.\n\n## Changes\nPending.\n\n## Verification\nPending.`,
       error: "",
-    } as any, true);
+    } as any, true, { successWaitMs: 100, successPollMs: 10 });
 
     assert.match(report, /^Status: partial/m);
     assert.match(report, /did not produce a complete final report/);
@@ -711,7 +765,7 @@ test("heading-only reports are downgraded to partial reports", async () => {
       success: true,
       output: headingOnly,
       error: "",
-    } as any, true);
+    } as any, true, { successWaitMs: 100, successPollMs: 10 });
 
     assert.match(report, /^Status: partial/m);
     assert.match(report, /did not produce a complete final report/);
@@ -761,7 +815,7 @@ test("successful subagent runs wait for a delayed final report write", async () 
       success: true,
       output: `Status: completed\n\n## Outcome\nAutonomous work has started.\n\n## Changes\nPending.\n\n## Verification\nPending.`,
       error: "",
-    } as any, true);
+    } as any, true, { successWaitMs: 6_000, successPollMs: 100 });
 
     assert.match(report, /最终报告在成功返回后稍晚落盘/);
     assert.match(report, /^Status: completed/m);
@@ -811,7 +865,7 @@ test("a session partial report does not preempt a delayed complete result file",
       success: true,
       output: partialReport,
       error: "",
-    } as any, false);
+    } as any, false, { successWaitMs: 2_000, successPollMs: 50 });
 
     assert.match(report, /^Status: completed/m);
     assert.match(report, /delayed final report was recovered/);
@@ -967,6 +1021,44 @@ The long report reached the caller intact.`;
   } finally {
     if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
     else process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("fallback partial subagent reports preserve enough captured output to keep tail evidence", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-fallback-report-tail-"));
+  try {
+    const { __testOnlyResolveSubagentFinalReport } = await import(`../src/autonomous-actions.js?fallback-tail=${Date.now()}`);
+    const resultFilePath = path.join(directory, "missing-result.md");
+    const tailMarker = "TAIL_EVIDENCE_7c4d91";
+    const longBody = `${"中间证据 ".repeat(900)}${tailMarker}`;
+    const partialOutput = `Status: partial\n\n## Outcome\n${longBody}\n\n## Changes\n- 保留更多原始输出。\n\n## Verification\n尚未完成最终验证，但已产生可审计的中间结果。`;
+
+    const task = {
+      id: "fallback-tail-task",
+      title: "兜底输出保真测试",
+      description: "验证没有最终稿时，兜底 partial 报告仍保留长尾证据",
+      status: "in-progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      sourceThoughtId: "report-test",
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const report = await __testOnlyResolveSubagentFinalReport(task, resultFilePath, {
+      runId: "run-fallback-tail",
+      success: true,
+      output: partialOutput,
+      error: "",
+    } as any, true, { successWaitMs: 0, successPollMs: 10 });
+
+    assert.match(report, /^Status: partial/m);
+    assert.match(report, /TAIL_EVIDENCE_7c4d91/);
+    assert.match(report, /## Verification/);
+  } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
 });

@@ -100,6 +100,7 @@ import {
   ExpressionFeedbackStore, resolveExpressionFeedbackPath,
   type ExpressionPolicyMode,
 } from "./expression/feedback-store.js";
+import { summarizeProactiveHelpQuality } from "./expression/feedback.js";
 import { ThoughtEpisodeStore, resolveThoughtEpisodeStorePath } from "./cognition/thought-store.js";
 import { buildUserLanguageInstruction, supportsLocalMessageTemplate } from "./language-context.js";
 import { buildGoalSystemSummary, recomputeGoalState } from "./goal-system.js";
@@ -536,6 +537,7 @@ export class ThoughtService {
 
     const store = await loadEgoStore(this.storePath);
     let ego = await this.removeInternalModelInteractions(store.ego);
+    ego = await this.mergeDuplicateProactiveOutbounds(ego);
     ego = await this.reconcileResolvedOperationalState(ego);
     await this.restoreDiversityState(ego);
     await this.initializeThoughtPool(ego);
@@ -555,7 +557,8 @@ export class ThoughtService {
 
     this.running = true;
 
-    // Send startup greeting to let the user know Soul is alive
+    // Startup alone is not user value. Keep the channel quiet until Soul has
+    // a grounded finding, completed task result, or other useful content.
     await this.sendStartupGreeting(ego);
 
     this.intervalId = setInterval(() => {
@@ -672,6 +675,38 @@ export class ThoughtService {
     return updated;
   }
 
+  private async mergeDuplicateProactiveOutbounds(ego: EgoState): Promise<EgoState> {
+    const proactive = ego.memories.filter((memory) =>
+      memory.type === "interaction"
+      && memory.tags.includes("outbound")
+      && memory.tags.includes("proactive"));
+    const redundantIds = new Set(ego.memories
+      .filter((memory) =>
+        memory.type === "interaction"
+        && memory.tags.includes("outbound")
+        && !memory.tags.includes("proactive")
+        && memory.content.length === 300
+        && proactive.some((candidate) =>
+          Math.abs(candidate.timestamp - memory.timestamp) <= 5_000
+          && candidate.content.length > memory.content.length
+          && candidate.content.startsWith(memory.content)))
+      .map((memory) => memory.id));
+    if (redundantIds.size === 0) return ego;
+    const updated = await updateEgoStore(this.storePath, (current) => {
+      current.memories = current.memories
+        .filter((memory) => !redundantIds.has(memory.id))
+        .map((memory) => ({
+          ...memory,
+          ...(memory.associations
+            ? { associations: memory.associations.filter((association) => !redundantIds.has(association.targetId)) }
+            : {}),
+        }));
+      return current;
+    });
+    log.info(`Merged ${redundantIds.size} truncated duplicate proactive outbound memory/memories`);
+    return updated;
+  }
+
   stop(): void {
     if (this.intervalId) {
       clearInterval(this.intervalId);
@@ -719,92 +754,9 @@ export class ThoughtService {
     log.info(`Thought cycle resumed by user interaction (next tick in ${this.checkIntervalMs / 1000}s)`);
   }
 
-  /**
-   * Send a brief greeting on startup so the user immediately sees Soul is active.
-   * Only sends if proactive messaging is configured.
-   */
-  private async sendStartupGreeting(ego: EgoState): Promise<void> {
-    if (!this.sendMessage || !this.proactiveChannel || !this.proactiveTarget) {
-      log.info("Startup greeting skipped: proactive messaging endpoint is incomplete");
-      return;
-    }
-
-    // Only greet on first boot or after a long absence. Track the greeting
-    // itself so repeated gateway restarts do not spam the user before any
-    // interaction has been recorded.
-    const startupGreetingMinAbsenceMs = this.thoughtFrequency < 0.5
-      ? 30 * 60 * 1000
-      : 12 * 60 * 60 * 1000;
-    const now = Date.now();
-    const lastContactAt = ego.lastInteractionTime ?? ego.lastStartupGreetingAt;
-    const lastGreetingAgeMs = ego.lastStartupGreetingAt
-      ? now - ego.lastStartupGreetingAt
-      : null;
-    if (lastGreetingAgeMs !== null && lastGreetingAgeMs < startupGreetingMinAbsenceMs) {
-      log.info(
-        `Startup greeting skipped: last greeting ${Math.floor(lastGreetingAgeMs / 60_000)}m ago ` +
-        `< ${Math.floor(startupGreetingMinAbsenceMs / 60_000)}m`,
-      );
-      return;
-    }
-
-    const hasNoContactHistory = !lastContactAt;
-    const contactAgeMs = lastContactAt ? now - lastContactAt : 0;
-    const hours = lastContactAt
-      ? Math.floor(contactAgeMs / (1000 * 60 * 60))
-      : 0;
-    if (!hasNoContactHistory && contactAgeMs < startupGreetingMinAbsenceMs) {
-      log.info(
-        `Startup greeting skipped: last contact ${Math.floor(contactAgeMs / 60_000)}m ago ` +
-        `< ${Math.floor(startupGreetingMinAbsenceMs / 60_000)}m`,
-      );
-      return;
-    }
-
-    const lang = supportsLocalMessageTemplate(ego);
-    const timeContext = hours > 0
-      ? (lang === "zh" ? `距离上次聊天已经${hours}小时了` : `it's been ${hours} hour${hours > 1 ? "s" : ""} since we last chatted`)
-      : "";
-    const focusLine = lang ? this.buildStartupFocusLine(ego, lang) : "";
-
-    let greeting = lang === "zh"
-      ? (this.thoughtFrequency < 0.5
-        ? `Soul已进入测试观察模式，我会更频繁地筛选能真正帮上忙的内容。${timeContext ? `${timeContext}，` : ""}${focusLine ? `${focusLine}。` : ""}只有判断有具体价值时才会打扰你。`
-        : `嗨，Soul刚刚醒来了，准备开始思考。${timeContext ? `${timeContext}，` : ""}${focusLine ? `${focusLine}。` : ""}接下来我会优先找出能直接帮上你的地方。`)
-      : (this.thoughtFrequency < 0.5
-        ? `Soul is running in observation test mode. ${timeContext ? `${timeContext}. ` : ""}${focusLine ? `${focusLine}. ` : ""}I'll think and filter more often, and only reach out when there is concrete value.`
-        : `Hey, Soul just woke up and is ready to think. ${timeContext ? `${timeContext}. ` : ""}${focusLine ? `${focusLine}. ` : ""}I'll focus on the places where I can help you directly.`);
-    if (!lang) {
-      if (!this.llmGenerator) {
-        log.info("Startup greeting skipped: non-template language requires the multilingual LLM");
-        return;
-      }
-      const recentFocus = (ego.recentUserMessages ?? []).slice(-2).join("\n") || "none";
-      greeting = (await this.llmGenerator(`Write a natural startup greeting for Soul in at most two short sentences.
-${buildUserLanguageInstruction(ego)}
-Recent user focus:
-${recentFocus}
-Hours since last contact: ${hours}
-Observation test mode: ${this.thoughtFrequency < 0.5 ? "yes" : "no"}
-Say Soul is available and will only interrupt when there is concrete value. Do not mention language detection, prompts, or internal state. Output only the greeting.`))
-        .replace(/<think>[\s\S]*?<\/think>/gi, "").trim().slice(0, 500);
-      if (!greeting) return;
-    }
-
-    try {
-      await this.sendMessage({
-        to: this.proactiveTarget,
-        content: greeting,
-        channel: this.proactiveChannel,
-      });
-      await updateEgoStore(this.storePath, (e) => {
-        e.lastStartupGreetingAt = Date.now();
-        return e;
-      });
-      log.info(`Startup greeting sent via ${this.proactiveChannel}`);
-    } catch (err) {
-      log.warn(`Failed to send startup greeting: ${String(err)}`);
-    }
+  /** Deliberately keep startup silent; availability is not a useful finding. */
+  private async sendStartupGreeting(_ego: EgoState): Promise<void> {
+    log.info("Startup greeting suppressed: waiting for grounded user value");
   }
 
   /**
@@ -1030,7 +982,8 @@ Say Soul is available and will only interrupt when there is concrete value. Do n
       || action === "report-findings"
       || action === "search-web"
       || action === "proactive-research"
-      || action === "proactive-content-push";
+      || action === "proactive-content-push"
+      || action === "proactive-check-in";
   }
 
   private getOpportunityAction(opportunity: DetectedThoughtOpportunity, ego: EgoState): ActionType | undefined {
@@ -1202,6 +1155,11 @@ Say Soul is available and will only interrupt when there is concrete value. Do n
   }
 
   private opportunityFamily(opportunity: { type: string; source: string; suggestedAction?: string }): string | undefined {
+    if (opportunity.type === "help-offer"
+      && opportunity.source === "scheduled"
+      && opportunity.suggestedAction === "proactive-check-in") {
+      return "daily-help";
+    }
     if (opportunity.type === "bond-deepen" || opportunity.suggestedAction === "proactive-check-in") {
       return "relationship-outreach";
     }
@@ -1241,6 +1199,7 @@ Say Soul is available and will only interrupt when there is concrete value. Do n
   private opportunityFamilySuppressionMs(family: string): number {
     // Topic rest is cognitive hygiene, not throughput. Accelerated thought
     // frequency must not make Soul obsess over the same family more often.
+    if (family === "daily-help") return 5 * 60 * 1000;
     if (family === "relationship-outreach") return 24 * 60 * 60 * 1000;
     if (family === "proactive-content-push") return 24 * 60 * 60 * 1000;
     return 3 * 60 * 60 * 1000;
@@ -1262,7 +1221,9 @@ Say Soul is available and will only interrupt when there is concrete value. Do n
         return;
       }
       await this.syncSelfImprovementGoal();
-      await this.maybePromptForAutonomousActions();
+      // autonomousActions=false is a deliberate read-only operating mode.
+      // Do not consume proactive outreach by repeatedly asking the user to
+      // override that safety choice.
       await this.maybeRefreshWorkspaceContext();
       await this.flushPendingMessage();
       const maintenanceRan = await this.runMaintenanceIfDue();
@@ -1457,102 +1418,6 @@ Say Soul is available and will only interrupt when there is concrete value. Do n
 
     log.info("Created goal-self-improve from userFacts directive");
     this.selfImprovementGoalSynced = true;
-  }
-
-  private async maybePromptForAutonomousActions(): Promise<void> {
-    if (this.autonomousActions) return;
-    if (!this.sendMessage || !this.proactiveChannel || !this.proactiveTarget) return;
-    if (!isGoodTimeForMessage()) return;
-
-    const store = await loadEgoStore(this.storePath);
-    const ego = store.ego;
-    const oneDayMs = 24 * 60 * 60 * 1000;
-    if (ego.lastAutonomousActionsPromptAt && Date.now() - ego.lastAutonomousActionsPromptAt < oneDayMs) {
-      return;
-    }
-
-    if (!this.hasAutonomousWorkDirective(ego)) {
-      return;
-    }
-
-    const templateLanguage = supportsLocalMessageTemplate(ego);
-    let content = templateLanguage === "zh"
-      ? "我检测到你希望我自动优化或修改项目，但 autonomousActions 还没有开启。要不要开启？开启后我才能自动改文件、运行写入类命令；未开启时只能分析和给建议。"
-      : "I noticed you want me to autonomously optimize or modify a project, but autonomousActions is not enabled. Do you want to enable it? With it on I can edit files and run write-capable commands; with it off I can only analyze and suggest changes.";
-    if (!templateLanguage) {
-      if (!this.llmGenerator) return;
-      content = (await this.llmGenerator(`Write a concise permission request to the user.
-${buildUserLanguageInstruction(ego)}
-Explain that autonomousActions is disabled. Ask whether to enable it. Explain that enabling it permits file edits and write-capable commands; otherwise Soul can only analyze and recommend. Preserve the literal config name autonomousActions. Output only the message.`))
-        .replace(/<think>[\s\S]*?<\/think>/gi, "").trim().slice(0, 600);
-      if (!content) return;
-    }
-
-    try {
-      await this.sendMessage({
-        to: this.proactiveTarget,
-        content,
-        channel: this.proactiveChannel,
-      });
-      await updateEgoStore(this.storePath, (e) => {
-        e.lastAutonomousActionsPromptAt = Date.now();
-        return e;
-      });
-      log.info("Prompted user to enable autonomousActions");
-    } catch (err) {
-      log.warn(`Failed to prompt for autonomousActions: ${String(err)}`);
-    }
-  }
-
-  private summarizeGreetingText(text: string, maxLength = 48): string {
-    const compact = text.replace(/\s+/g, " ").trim();
-    if (compact.length <= maxLength) return compact;
-    return `${compact.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
-  }
-
-  private buildStartupFocusLine(ego: EgoState, lang: "zh" | "en"): string {
-    const recentUserMessage = [...(ego.recentUserMessages ?? [])]
-      .reverse()
-      .find((message) => message.trim().length >= 8);
-    const activeGoal = [...ego.goals]
-      .filter((goal) => {
-        if (goal.status !== "active") return false;
-        const goalText = `${goal.id} ${goal.title} ${goal.description}`;
-        return !/(?:self.?improv|maintenance|observe|know the user|build trust|了解用户|建立信任)/i.test(goalText);
-      })
-      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
-    const activeFact = [...(ego.userFacts ?? [])]
-      .filter((fact) => fact.validity !== "superseded" && fact.confidence >= 0.7)
-      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
-
-    const items: string[] = [];
-    if (recentUserMessage) {
-      items.push(lang === "zh"
-        ? `我记得你最近在关注「${this.summarizeGreetingText(recentUserMessage)}」`
-        : `I remember your recent focus: “${this.summarizeGreetingText(recentUserMessage)}”`);
-    }
-    if (activeGoal) {
-      items.push(lang === "zh"
-        ? `我会优先盯住「${this.summarizeGreetingText(activeGoal.title)}」`
-        : `I’ll keep an eye on “${this.summarizeGreetingText(activeGoal.title)}”`);
-    }
-    if (activeFact) {
-      items.push(lang === "zh"
-        ? `我也会沿着「${this.summarizeGreetingText(activeFact.content)}」继续找具体帮助`
-        : `I’ll keep following “${this.summarizeGreetingText(activeFact.content)}” for concrete help`);
-    }
-
-    return items.slice(0, 2).join(lang === "zh" ? "；" : " ");
-  }
-
-  private hasAutonomousWorkDirective(ego: EgoState): boolean {
-    const directiveRe = /(?:\b(?:autonomous|optimi[sz]e|improve|modify|edit|write|patch|fix|deploy|execute|run|ssh)\b|\u4f18\u5316|\u4fee\u6539|\u6539\u8fdb|\u6539\u5584|\u4fee\u590d|\u6267\u884c|\u90e8\u7f72|\u81ea\u4e3b|\u9879\u76ee|\u76ee\u5f55|\u4ee3\u7801)/i;
-    const texts = [
-      ...(ego.goals ?? []).filter((g) => g.status === "active").map((g) => `${g.title} ${g.description}`),
-      ...(ego.userFacts ?? []).filter((f) => f.validity !== "superseded" && f.confidence >= 0.6).map((f) => f.content),
-      ...(ego.recentUserMessages ?? []).slice(-10),
-    ];
-    return texts.some((text) => directiveRe.test(text));
   }
 
   /**
@@ -2004,6 +1869,7 @@ Explain that autonomousActions is disabled. Ask whether to enable it. Explain th
       executed: false,
       relatedNeeds: [],
       actionType: "send-message",
+      ...(expressionProposal ? { actionParams: { expressionProposalId: expressionProposal.id } } : {}),
     };
 
     let result: Awaited<ReturnType<typeof executeThoughtAction>> | undefined;
@@ -2097,6 +1963,28 @@ Explain that autonomousActions is disabled. Ask whether to enable it. Explain th
     const opportunity = detectMaintenanceOpportunities(ctx)
       .find((candidate) => candidate.type === "self-improvement-monitor");
     if (!opportunity) return false;
+    const maintenanceParams = opportunity.actionParams ?? {};
+    const acceptanceCriteria = Array.isArray(maintenanceParams.acceptanceCriteria)
+      ? maintenanceParams.acceptanceCriteria.filter((item): item is string =>
+        typeof item === "string" && item.trim().length > 0)
+      : [];
+    const evidence = Array.isArray(maintenanceParams.maintenanceEvidence)
+      ? maintenanceParams.maintenanceEvidence.filter((item): item is string =>
+        typeof item === "string" && item.trim().length > 0)
+      : [];
+    const alignedGoals = Array.isArray(maintenanceParams.maintenanceAlignedGoals)
+      ? maintenanceParams.maintenanceAlignedGoals.filter((item): item is string =>
+        typeof item === "string" && item.trim().length > 0)
+      : [];
+    const userBenefit = typeof maintenanceParams.maintenanceUserBenefit === "string"
+      ? maintenanceParams.maintenanceUserBenefit.trim()
+      : "";
+    if (!userBenefit || acceptanceCriteria.length < 2 || evidence.length === 0 || alignedGoals.length === 0) {
+      log.warn(
+        "Maintenance suppressed: requires concrete evidence, goal alignment, user benefit, and acceptance criteria",
+      );
+      return false;
+    }
 
     const workItem = buildThoughtFromOpportunity(opportunity, ego, Boolean(this.subAgentRunner));
     workItem.content = `Scheduled maintenance: ${opportunity.triggerDetail}`;
@@ -2646,6 +2534,49 @@ Explain that autonomousActions is disabled. Ask whether to enable it. Explain th
     return Boolean(output) && !/^(?:skipped-|cooldown$)/.test(output);
   }
 
+  private tracksUserVisibleExpression(actionType: ActionType | undefined): boolean {
+    return actionType === "send-message"
+      || actionType === "proactive-research"
+      || actionType === "proactive-content-push"
+      || actionType === "proactive-check-in"
+      || actionType === "report-findings";
+  }
+
+  private async recordExpressionOutcome(
+    thought: Thought,
+    actionResult: Awaited<ReturnType<typeof executeThoughtAction>>,
+  ): Promise<void> {
+    if (!this.expressionStore || !this.tracksUserVisibleExpression(thought.actionType)) return;
+    const existingProposalId = typeof thought.actionParams?.expressionProposalId === "string"
+      ? thought.actionParams.expressionProposalId : undefined;
+    const expressed = this.actionResultWasExpressed(actionResult);
+    let proposalId = existingProposalId;
+    if (!proposalId) {
+      const output = typeof actionResult.result.result === "string" ? actionResult.result.result : "";
+      const proposal = await this.expressionStore.propose({
+        sourceType: thought.actionType === "report-findings" ? "task-result" : "thought",
+        sourceId: thought.id,
+        content: expressed ? output : thought.content,
+        reason: expressed
+          ? `A ${thought.actionType} message was delivered to the user.`
+          : `A ${thought.actionType} message was considered for proactive delivery.`,
+      });
+      proposalId = proposal.id;
+    }
+    await this.expressionStore.resolve(
+      proposalId,
+      expressed,
+      expressed ? undefined : this.expressionWithheldReason(actionResult),
+    );
+  }
+
+  private latestSentExpression(proposals: Awaited<ReturnType<ExpressionStore["load"]>>["proposals"]) {
+    return proposals
+      .filter((item) => item.status === "sent"
+        && Date.now() - (item.evaluatedAt ?? item.createdAt) < 24 * 60 * 60 * 1000)
+      .sort((a, b) => (b.evaluatedAt ?? b.createdAt) - (a.evaluatedAt ?? a.createdAt))[0];
+  }
+
   private async observeExpiredExpressionWindows(): Promise<void> {
     if (!this.expressionFeedbackStore || !this.expressionStore) return;
     const [expressions, feedback] = await Promise.all([
@@ -2659,6 +2590,17 @@ Explain that autonomousActions is disabled. Ask whether to enable it. Explain th
         await this.expressionFeedbackStore.observeNoReply(proposal);
       }
     }
+    const refreshedFeedback = await this.expressionFeedbackStore.load();
+    const quality = summarizeProactiveHelpQuality(expressions.proposals, refreshedFeedback.events);
+    const helpfulRate = quality.confirmedHelpfulRate === null
+      ? "unrated"
+      : `${Math.round(quality.confirmedHelpfulRate * 100)}%`;
+    log.info(
+      `Proactive help quality ${quality.windowDays}d: sent=${quality.sent}, task-results=${quality.taskResults}, ` +
+      `helpful=${quality.confirmedHelpful}, engaged=${quality.engaged}, negative=${quality.negative}, ` +
+      `unknown=${quality.unknown}, helpful-rate=${helpfulRate}, ` +
+      `feedback-coverage=${Math.round(quality.feedbackCoverage * 100)}%`,
+    );
   }
 
   private expressionWithheldReason(
@@ -2753,6 +2695,12 @@ Explain that autonomousActions is disabled. Ask whether to enable it. Explain th
     } catch (err) {
       log.error(`executeThoughtAction threw unhandled error: ${String(err)}`);
       return undefined;
+    }
+
+    try {
+      await this.recordExpressionOutcome(thought, actionResult);
+    } catch (err) {
+      log.warn(`Expression outcome tracking failed for ${thought.actionType}: ${String(err)}`);
     }
 
     if (actionResult.result.success) {
@@ -3299,8 +3247,7 @@ Explain that autonomousActions is disabled. Ask whether to enable it. Explain th
       }
       if (this.expressionFeedbackStore && this.expressionStore) {
         const expressions = await this.expressionStore.load();
-        const proposal = expressions.proposals.find((item) => item.status === "sent"
-          && Date.now() - (item.evaluatedAt ?? item.createdAt) < 24 * 60 * 60 * 1000);
+        const proposal = this.latestSentExpression(expressions.proposals);
         if (proposal) {
           await this.expressionFeedbackStore.observeReply(proposal, text, messageId || createdInteractionMemoryId);
         }
@@ -3900,8 +3847,7 @@ If there are no new preferences, return an empty array: []`;
       && signals.some((signal) => ["positive-feedback", "negative-feedback", "correction",
         "bad-timing", "already-known", "adopted"].includes(signal))) {
       const expressions = await this.expressionStore.load();
-      const proposal = expressions.proposals.find((item) => item.status === "sent"
-        && Date.now() - (item.evaluatedAt ?? item.createdAt) < 24 * 60 * 60 * 1000);
+      const proposal = this.latestSentExpression(expressions.proposals);
       if (proposal) {
         await this.expressionFeedbackStore.observeReply(
           proposal,

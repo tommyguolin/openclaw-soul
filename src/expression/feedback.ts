@@ -1,5 +1,6 @@
 import { contentTokens, jaccard } from "../thought-emergence.js";
 import type { InteractionSemanticSignal } from "../types.js";
+import type { ExpressionProposal } from "./types.js";
 
 export type FeedbackObservation =
   | "explicit-positive"
@@ -34,6 +35,73 @@ export interface AdaptiveExpressionPolicyState {
   valueThresholdDelta: number;
   interruptionCost: number;
   samples: number;
+}
+
+export interface ProactiveHelpQualitySummary {
+  windowDays: number;
+  sent: number;
+  taskResults: number;
+  confirmedHelpful: number;
+  engaged: number;
+  negative: number;
+  unknown: number;
+  /** Confirmed useful/adopted messages divided by explicitly rated messages. */
+  confirmedHelpfulRate: number | null;
+  /** Sent messages with any related, positive, or negative user signal. */
+  feedbackCoverage: number;
+}
+
+/**
+ * Summarize whether proactive outreach actually helped the user. No reply is
+ * deliberately "unknown": silence must not be treated as rejection.
+ */
+export function summarizeProactiveHelpQuality(
+  proposals: ExpressionProposal[],
+  events: ExpressionFeedbackEvent[],
+  now = Date.now(),
+  windowDays = 7,
+): ProactiveHelpQualitySummary {
+  const cutoff = now - windowDays * 24 * 60 * 60 * 1000;
+  const sent = proposals.filter((proposal) =>
+    proposal.status === "sent"
+    && (proposal.evaluatedAt ?? proposal.createdAt) >= cutoff);
+  const bestEvent = new Map<string, ExpressionFeedbackEvent>();
+  for (const event of events) {
+    if (event.observedAt < cutoff) continue;
+    const current = bestEvent.get(event.proposalId);
+    if (!current || event.inference.confidence > current.inference.confidence) {
+      bestEvent.set(event.proposalId, event);
+    }
+  }
+
+  const positiveLabels = new Set<ProactiveFeedback>(["useful", "adopted"]);
+  const negativeLabels = new Set<ProactiveFeedback>([
+    "already-known", "corrected", "annoying", "bad-timing", "not-useful",
+  ]);
+  let confirmedHelpful = 0;
+  let engaged = 0;
+  let negative = 0;
+  let unknown = 0;
+  for (const proposal of sent) {
+    const label = bestEvent.get(proposal.id)?.inference.label;
+    if (label && positiveLabels.has(label)) confirmedHelpful += 1;
+    else if (label && negativeLabels.has(label)) negative += 1;
+    else if (label === "engaged") engaged += 1;
+    else unknown += 1;
+  }
+  const rated = confirmedHelpful + negative;
+  const covered = confirmedHelpful + negative + engaged;
+  return {
+    windowDays,
+    sent: sent.length,
+    taskResults: sent.filter((proposal) => proposal.sourceType === "task-result").length,
+    confirmedHelpful,
+    engaged,
+    negative,
+    unknown,
+    confirmedHelpfulRate: rated > 0 ? confirmedHelpful / rated : null,
+    feedbackCoverage: sent.length > 0 ? covered / sent.length : 0,
+  };
 }
 
 export function inferExpressionFeedback(

@@ -40,10 +40,11 @@ const AUTONOMOUS_AGENT_QUICK_CHECK_SECONDS = 60;
 // the final report file. The write-out path is often the last thing to land
 // under load, so keep a wider but still bounded recovery window.
 const SUBAGENT_GRACE_PERIOD_MS = 15 * 60 * 1000;
+const SUBAGENT_FAILURE_SETTLE_MS = 60_000;
 // Successful runs can still take a few extra seconds to flush their final
 // report after the runner returns. Keep this longer than the common write
 // latency so we prefer a complete report over a premature partial fallback.
-const SUBAGENT_SUCCESS_SETTLE_MS = 30_000;
+const SUBAGENT_SUCCESS_SETTLE_MS = 120_000;
 const SUBAGENT_SUCCESS_POLL_MS = 2_000;
 const SUBAGENT_STALE_SETTLE_MS = 60 * 1000;
 const AUTONOMOUS_FAILURE_BACKOFF_MS = 30 * 60 * 1000;
@@ -109,13 +110,17 @@ function isCompletedTaskForUserReport(task: AutonomousTask): boolean {
 
 function normalizeCompletedReportOpening(message: string, userLanguage?: string): string {
   if (userLanguage === "zh-CN" || /[\u4e00-\u9fff]/.test(message)) {
+    // Normalize common Chinese opening phrases to a concise "已完成：" prefix.
+    // Covers both investigative (检查了, 分析了, 调查了) and fix-completion
+    // (修复了, 发现并修复了) patterns that the LLM actually produces in
+    // autonomous task reports.
     return message.replace(
-      /^(?:这次(?:我)?(?:检查了|查了|分析了|排查了)|我(?:检查了|查了|分析了|排查了))\s*/u,
+      /^(?:这次(?:我)?(?:检查了|查了|分析了|排查了|调查了|调查并修复了|发现并修复了|识别并修复了)|我(?:检查了|查了|分析了|排查了|调查了)|修复了|调查并修复了|发现并修复了|识别并修复了)\s*/u,
       "已完成：",
     );
   }
   return message.replace(
-    /^I\s+(?:checked|investigated|looked into|analyzed)\s+/i,
+    /^I\s+(?:checked|investigated|looked into|analyzed|found and fixed|identified and fixed)\s+/i,
     "Completed: ",
   );
 }
@@ -142,7 +147,7 @@ function formatMaintenanceFocus(thought: Thought): string {
     lines.push(`- Goal alignment: ${alignment}`);
   }
   if (evidence.length > 0) {
-    lines.push(`- Evidence: ${evidence.map((item) => item.slice(0, 180)).join(" | ")}`);
+    lines.push(`- Evidence: ${evidence.map((item) => item.slice(0, 800)).join("\n---\n")}`);
   }
   if (mode) {
     lines.push(`- Execution mode: ${mode}`);
@@ -246,15 +251,11 @@ function isFinalTaskReport(result: string): boolean {
 }
 
 function reportStatusToTaskStatus(result: string): "awaiting-restart" | "completed" | "failed" {
-  // "partial" and "blocked" indicate the subagent did useful work but
-  // could not fully complete (timeout, acceptance-criteria-not-met, etc.).
-  // Treat them as "completed" to avoid triggering failure backoff that
-  // would block future subagent-improve tasks for hours.
+  // Preserve useful partial/blocked evidence, but never represent incomplete
+  // work as successful completion.
   const status = taskReportStatus(result);
   if (status === "awaiting-restart") return "awaiting-restart";
-  if (status === "completed" || status === "partial" || status === "blocked") {
-    return "completed";
-  }
+  if (status === "completed") return "completed";
   return "failed";
 }
 
@@ -440,17 +441,37 @@ async function requestGatewayRestart(
   return result;
 }
 
+function isTerminalTaskReport(result: string): boolean {
+  const status = taskReportStatus(result);
+  return status === "completed" || status === "awaiting-restart";
+}
+
 /**
  * A timed-out subagent can still be writing its final report. Poll the file
  * during the bounded grace period instead of sleeping blindly and then
  * overwriting a report that arrived while we waited.
  */
-async function waitForFinalTaskReport(resultFilePath: string, maxWaitMs: number, pollMs = 5_000): Promise<string | null> {
+async function waitForFinalTaskReport(
+  resultFilePath: string,
+  maxWaitMs: number,
+  pollMs = 5_000,
+  acceptPartial = false,
+): Promise<string | null> {
   const deadline = Date.now() + maxWaitMs;
   while (true) {
     try {
       const content = readFileSync(resultFilePath, "utf-8").trim();
-      if (content && isFinalTaskReport(content)) return content;
+      if (content) {
+        if (acceptPartial) {
+          const status = taskReportStatus(content);
+          if (status === "completed" || status === "awaiting-restart"
+            || status === "partial" || status === "blocked") {
+            return content;
+          }
+        } else if (isTerminalTaskReport(content) && isFinalTaskReport(content)) {
+          return content;
+        }
+      }
     } catch {
       // The file may not have been created yet.
     }
@@ -465,6 +486,12 @@ async function resolveSubagentFinalReport(
   resultFilePath: string,
   subResult: SubAgentRunResult,
   zh: boolean,
+  settleOptions?: {
+    successWaitMs?: number;
+    successPollMs?: number;
+    failureWaitMs?: number;
+    failurePollMs?: number;
+  },
 ): Promise<string> {
   const readResolvedReports = (): string[] => {
     const candidates: string[] = [];
@@ -499,14 +526,33 @@ async function resolveSubagentFinalReport(
 
   const delayedReport = await waitForFinalTaskReport(
     resultFilePath,
-    subResult.success ? SUBAGENT_SUCCESS_SETTLE_MS : SUBAGENT_GRACE_PERIOD_MS,
-    subResult.success ? SUBAGENT_SUCCESS_POLL_MS : 5_000,
+    subResult.success
+      ? (settleOptions?.successWaitMs ?? SUBAGENT_SUCCESS_SETTLE_MS)
+      : (settleOptions?.failureWaitMs ?? SUBAGENT_FAILURE_SETTLE_MS),
+    subResult.success
+      ? (settleOptions?.successPollMs ?? SUBAGENT_SUCCESS_POLL_MS)
+      : (settleOptions?.failurePollMs ?? 5_000),
+    !subResult.success,
   );
   if (delayedReport) return delayedReport;
 
   const settledCandidates = readResolvedReports();
   const settledComplete = settledCandidates.find(reportRepresentsSuccessfulCompletion);
   if (settledComplete) return settledComplete;
+
+  // Direct file read check for partial/blocked reports that don't meet the
+  // 3-section requirement (isFinalTaskReport → hasRequiredReportSections)
+  // but still contain substantive findings from the subagent.
+  // readResolvedReports filters on isFinalTaskReport, making such reports
+  // invisible to terminalCandidates — without this fallback the subagent's
+  // actual work is silently replaced with a generic synthetic report.
+  try {
+    const rawContent = readFileSync(resultFilePath, "utf-8").trim();
+    const rawStatus = taskReportStatus(rawContent);
+    if ((rawStatus === "partial" || rawStatus === "blocked") && rawContent.length > 50) {
+      return rawContent;
+    }
+  } catch { /* result file not available */ }
 
   // If no complete report arrived, preserve the best real terminal report
   // before synthesizing a fallback. Prefer partial/blocked evidence over a
@@ -3252,8 +3298,8 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
           : lastAssistantText;
         const detail = `Agent session ${name.name} stopped before producing a final result file${task.resultFilePath ? ` (${task.resultFilePath})` : ""}.${
           bestText !== lastAssistantText
-            ? ` Best analysis excerpt (${bestText.length} chars): ${bestText.slice(0, 4000)}`
-            : ` Last partial output: ${lastAssistantText.slice(0, 4000)}`
+            ? ` Best analysis excerpt (${bestText.length} chars): ${bestText.slice(0, 1600)}`
+            : ` Last partial output: ${lastAssistantText.slice(0, 1200)}`
         }`;
         const hasUsefulPartial = /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(bestText);
         return {
@@ -3275,8 +3321,14 @@ export async function __testOnlyResolveSubagentFinalReport(
   resultFilePath: string,
   subResult: SubAgentRunResult,
   zh: boolean,
+  settleOptions?: {
+    successWaitMs?: number;
+    successPollMs?: number;
+    failureWaitMs?: number;
+    failurePollMs?: number;
+  },
 ): Promise<string> {
-  return resolveSubagentFinalReport(task, resultFilePath, subResult, zh);
+  return resolveSubagentFinalReport(task, resultFilePath, subResult, zh, settleOptions);
 }
 
 export function __testOnlyReportShowsVerifiedCodeChange(result: string): boolean {
@@ -3426,7 +3478,11 @@ export async function pollActiveTasks(
         continue;
       }
       const isTerminalTask = task.status === "completed" || task.status === "failed";
-      if (task.status !== "in-progress" && !(isTerminalTask && !task.resultDelivered)) continue;
+      const storedReportStatus = taskReportStatus(task.result ?? "");
+      const hasLegacyCompletedInterim = task.status === "completed"
+        && (storedReportStatus === "partial" || storedReportStatus === "blocked");
+      if (task.status !== "in-progress"
+        && !(isTerminalTask && (!task.resultDelivered || hasLegacyCompletedInterim))) continue;
 
       // Check result file first — re-read even if task.result exists but
       // the task currently holds a non-final result or the file was updated
@@ -3440,7 +3496,7 @@ export async function pollActiveTasks(
           } catch { return false; }
         })();
         const shouldReadResultFile = isTerminalTask
-          ? !task.resultDelivered
+          ? !task.resultDelivered || hasLegacyCompletedInterim
           : !storedResultIsFinal || fileIsNewer;
         if (shouldReadResultFile) {
           try {
@@ -3455,6 +3511,16 @@ export async function pollActiveTasks(
             }
           } catch { /* file not ready yet */ }
         }
+      }
+
+      if (hasLegacyCompletedInterim) {
+        // Repair state produced by the former partial→completed mapping, but
+        // only after a newer final result file had a chance to replace it.
+        task.status = "failed";
+        task.completedAt ??= now;
+        task.updatedAt = now;
+        if (!task.resultDelivered) newlyCompleted.push({ ...task });
+        continue;
       }
 
       if (isTerminalTask) continue;
@@ -3556,4 +3622,10 @@ export async function pollActiveTasks(
     log.info(`Tasks finished: ${newlyCompleted.map((t) => `${t.id}(${t.status}${t.result ? ",has-result" : ",no-result"})`).join(", ")}`);
   }
   return newlyCompleted;
+}
+
+export function __testOnlyReportStatusToTaskStatus(
+  result: string,
+): "awaiting-restart" | "completed" | "failed" {
+  return reportStatusToTaskStatus(result);
 }
