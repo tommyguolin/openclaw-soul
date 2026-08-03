@@ -2,8 +2,12 @@
 
 ## Unreleased
 
-- **Make proactive help frequent without a daily ceiling**: Soul now targets at least roughly ten grounded help opportunities per day on a two-hour baseline, immediately surfaces new task evidence or grounded findings, rotates projects/goals/facts through distinct analytical angles, counts only delivered outreach, and retries rejected/failed attempts. Generic silence-based bonding messages were removed; factuality, semantic-quality, similarity, and active-conversation gates still apply.
+- **Make proactive help value-triggered instead of quota-triggered**: A two-hour timer now opens an eligibility review rather than imposing a daily minimum. Ordinary scheduled help must add information and can be suppressed as repetition; new task evidence or grounded findings remain immediate. Repeated no-reply windows stay neutral about content while gradually reducing interruption frequency.
 ### Changes
+
+- **Fix production-scale cognitive emergence**: Durable concerns reactivated by multiple independent mechanisms can now form an endogenous workspace at the real 30-minute cadence. Cycle journals include selection thresholds, top candidates, mechanisms, and rejection reasons for diagnosis.
+- **Turn detected rumination into a strategy change**: Thought Episodes persist cognitive moves and stagnation. Rephrased conclusions without new evidence are rejected, and the next emergence must research, test a counterexample, design an experiment, prioritize, release the concern, or remain silent.
+- **Strengthen mentor-style guidance**: Goal/project outreach must identify the consequential tradeoff, recommend one direction, name a concrete checkpoint, separate fact from inference, and state what evidence would change the recommendation.
 
 - **Keep gateway startup silent**: Soul no longer sends an availability-only greeting after startup; it waits for a grounded finding, completed task result, or other concrete user value.
 - **Require evidence and acceptance criteria for maintenance**: Scheduled self-improvement now needs a concrete failure signal, explicit user benefit, goal alignment, and at least two verification criteria. Successful `report-findings` events can no longer feed a new `goal-alignment` maintenance loop.

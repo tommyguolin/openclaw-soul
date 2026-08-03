@@ -1001,6 +1001,35 @@ export class ThoughtService {
     });
   }
 
+  private async filterAdaptiveExpressionTiming(
+    opportunities: DetectedThoughtOpportunity[],
+  ): Promise<DetectedThoughtOpportunity[]> {
+    if (this.expressionPolicy !== "adaptive" || !this.expressionFeedbackStore || !this.expressionStore) {
+      return opportunities;
+    }
+    const [feedback, expressions] = await Promise.all([
+      this.expressionFeedbackStore.load(),
+      this.expressionStore.load(),
+    ]);
+    if (feedback.policy.minimumAgeMultiplier <= 1) return opportunities;
+    const latestOrdinaryExpression = expressions.proposals
+      .filter((proposal) => proposal.status === "sent" && proposal.sourceType !== "task-result")
+      .sort((a, b) => (b.evaluatedAt ?? b.createdAt) - (a.evaluatedAt ?? a.createdAt))[0];
+    if (!latestOrdinaryExpression) return opportunities;
+    const minimumInterval = 2 * 60 * 60 * 1000 * feedback.policy.minimumAgeMultiplier;
+    const age = Date.now() - (latestOrdinaryExpression.evaluatedAt ?? latestOrdinaryExpression.createdAt);
+    if (age >= minimumInterval) return opportunities;
+    const filtered = opportunities.filter((opportunity) => !(opportunity.type === "help-offer"
+      && opportunity.suggestedAction === "proactive-check-in"
+      && opportunity.actionParams?.dailyHelp === true
+      && opportunity.actionParams?.newImmediateEvidence !== true));
+    if (filtered.length !== opportunities.length) {
+      log.info(`Adaptive pacing deferred scheduled help for ${Math.ceil((minimumInterval - age) / 60_000)}m `
+        + `after unanswered outreach (multiplier=${feedback.policy.minimumAgeMultiplier.toFixed(2)})`);
+    }
+    return filtered;
+  }
+
   private isOpportunityActionReady(opportunity: DetectedThoughtOpportunity, ego: EgoState): boolean {
     const action = this.getOpportunityAction(opportunity, ego);
     if (!action || action === "none") return true;
@@ -1250,8 +1279,12 @@ export class ThoughtService {
           .map((resolution) => resolution.resolutionText),
         mode: this.cognitionMode === "shadow" || this.cognitionMode === "primary" ? this.cognitionMode : "observe",
         ...((this.cognitionMode === "shadow" || this.cognitionMode === "primary") && this.shadowLLMGenerator
-          ? { emerge: (workspace: import("./cognition/types.js").CognitiveWorkspace) =>
-            emergeFromWorkspace(workspace, this.shadowLLMGenerator!, ego.userLanguage ?? undefined) }
+          ? { emerge: async (workspace: import("./cognition/types.js").CognitiveWorkspace) => {
+            const guidance = this.cognitionMode === "primary"
+              ? await this.thoughtEpisodeStore?.guidanceForWorkspace(workspace.items.map((item) => item.trace.id))
+              : undefined;
+            return emergeFromWorkspace(workspace, this.shadowLLMGenerator!, ego.userLanguage ?? undefined, guidance);
+          } }
           : {}),
       });
       if ((cycle?.workspace.expansion?.added ?? 0) > 0) {
@@ -1323,8 +1356,15 @@ export class ThoughtService {
           strength: item.activation,
           observedAt: cycle.record.timestamp,
         })),
+        cognitiveMove,
       })
       : undefined;
+    if (episode?.operation === "stagnated") {
+      log.info(`Cognition primary episode stalled: id=${episode.episode.id}, count=${episode.episode.stagnationCount}; `
+        + `next=${episode.episode.requiredNextMoves.join(",")}`);
+      await targetPool.recordObservation(true);
+      return;
+    }
     const candidate = await targetPool.addCandidate({
       content: emergence.thought,
       sourceMemoryIds: sourceItems.map((item) => item.trace.sourceId),
@@ -2197,7 +2237,9 @@ export class ThoughtService {
             return;
           }
           await this.waitForLLMRateLimit(signal);
-          cycleOpportunities = this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego);
+          cycleOpportunities = await this.filterAdaptiveExpressionTiming(
+            this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego),
+          );
 
           // No opportunities at all — nothing worth thinking about (no conversations,
           // no problems, no interests). Skip instead of generating a generic fallback.
@@ -2341,7 +2383,9 @@ export class ThoughtService {
           await recordCycle("skipped", "aborted before opportunity detection");
           return;
         }
-        cycleOpportunities = this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego);
+        cycleOpportunities = await this.filterAdaptiveExpressionTiming(
+          this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego),
+        );
         if (cycleOpportunities.length === 0) {
           if (this.cognitionMode !== "primary") this.applySkipBackoff("no opportunities (idle — no conversations or problems)");
           await recordCycle("skipped", this.cognitionMode === "primary"

@@ -2,7 +2,7 @@ import type { LLMGenerator } from "../soul-llm.js";
 import { parseSpontaneousResponse } from "../thought-emergence.js";
 import type { CognitiveWorkspace, EmergenceResult } from "./types.js";
 
-export function buildWorkspaceEmergencePrompt(workspace: CognitiveWorkspace, language?: string): string {
+export function buildWorkspaceEmergencePrompt(workspace: CognitiveWorkspace, language?: string, progressGuidance?: string): string {
   const materials = workspace.items.map((item, index) =>
     `--- material ${index + 1} (${item.role === "associative" ? "exploratory association" : "current attention"}, `
     + `${item.trace.provenance}, activation=${item.activation.toFixed(2)})\n${item.trace.content.slice(0, 400)}`
@@ -18,6 +18,7 @@ same depth and completeness as a response in the main conversation.
 Do not force unrelated materials into a connection.
 Exploratory association materials are prompts for a possible question or analogy, never evidence that a connection is true.
 If a thought depends on an exploratory bridge, keep that uncertainty visible in the thought itself.
+${progressGuidance ? `\nCognitive progress constraint:\n${progressGuidance}\n` : ""}
 
 Express the complete thought naturally. There is no sentence, word, or character limit.
 If no distinct verbal thought forms, output exactly NO_THOUGHT.
@@ -43,10 +44,11 @@ export async function emergeFromWorkspace(
   workspace: CognitiveWorkspace,
   llm: LLMGenerator,
   language?: string,
+  progressGuidance?: string,
 ): Promise<EmergenceResult> {
   if (!workspace.allowEmergence) return { outcome: "silence", reason: "pre-generation" };
   try {
-    const cleaned = cleanOutput(await llm(buildWorkspaceEmergencePrompt(workspace, language)));
+    const cleaned = cleanOutput(await llm(buildWorkspaceEmergencePrompt(workspace, language, progressGuidance)));
     if (!cleaned || /^NO_THOUGHT[.!]?$/i.test(cleaned)) {
       return { outcome: "silence", reason: "model-no-thought" };
     }

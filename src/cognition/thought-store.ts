@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { contentTokens, jaccard } from "../thought-emergence.js";
+import { assessThoughtAdvance, contentTokens, jaccard } from "../thought-emergence.js";
 import type { EpistemicNature } from "../thought-pool.js";
 import type { ThoughtEpisode, ThoughtEpisodeStoreFile, ThoughtEvidence } from "./thought-episode.js";
 
@@ -16,9 +16,10 @@ export interface ThoughtEpisodeInput {
   causalTraceIds: string[];
   stimulusId?: string;
   evidence: ThoughtEvidence[];
+  cognitiveMove: string;
 }
 
-export type ThoughtIntegrationOperation = "created" | "supported" | "revised" | "contradicted";
+export type ThoughtIntegrationOperation = "created" | "supported" | "revised" | "contradicted" | "stagnated";
 
 function contradictsPrior(content: string): boolean {
   return /(?:并不是|不是.*而是|与之前.*相反|推翻|不再认为|rather than|not .* but|contradict|opposite|earlier .* wrong)/i.test(content);
@@ -32,7 +33,12 @@ export class ThoughtEpisodeStore {
     try {
       const parsed = JSON.parse(await fs.promises.readFile(this.filePath, "utf8")) as Partial<ThoughtEpisodeStoreFile>;
       if (parsed.version === 1 && Array.isArray(parsed.episodes)) {
-        return { version: 1, updatedAt: Number(parsed.updatedAt) || Date.now(), episodes: parsed.episodes };
+        return { version: 1, updatedAt: Number(parsed.updatedAt) || Date.now(), episodes: parsed.episodes.map((episode) => ({
+          ...episode,
+          cognitiveMoves: Array.isArray(episode.cognitiveMoves) ? episode.cognitiveMoves : [],
+          stagnationCount: Number(episode.stagnationCount) || 0,
+          requiredNextMoves: Array.isArray(episode.requiredNextMoves) ? episode.requiredNextMoves : [],
+        })) };
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -58,7 +64,8 @@ export class ThoughtEpisodeStore {
         id: randomBytes(8).toString("hex"), workspaceId: input.workspaceId,
         content: input.content, epistemicNature: input.epistemicNature,
         state: "forming", causalTraceIds: [...new Set(input.causalTraceIds)], evidence: input.evidence,
-        revisions: [], activationCount: 1, distinctStimulusIds: input.stimulusId ? [input.stimulusId] : [],
+        revisions: [], cognitiveMoves: [input.cognitiveMove], stagnationCount: 0, requiredNextMoves: [],
+        activationCount: 1, distinctStimulusIds: input.stimulusId ? [input.stimulusId] : [],
         createdAt: now, updatedAt: now,
       };
       file.episodes.push(episode);
@@ -68,14 +75,33 @@ export class ThoughtEpisodeStore {
     }
 
     const episode = active.episode;
+    const previousEvidenceIds = episode.evidence.filter((item) => item.grounded).map((item) => item.sourceId);
+    const evidenceIds = input.evidence.filter((item) => item.grounded).map((item) => item.sourceId);
+    const contradiction = contradictsPrior(input.content);
+    const advance = assessThoughtAdvance(input.content, [episode.content], episode.cognitiveMoves.slice(-2), {
+      evidenceIds,
+      previousEvidenceIds,
+    });
+    if (!contradiction && !advance.accepted) {
+      episode.activationCount += 1;
+      episode.stagnationCount += 1;
+      episode.requiredNextMoves = ["research", "counterexample", "experiment-design", "prioritization", "release"];
+      episode.updatedAt = now;
+      file.updatedAt = now;
+      await this.save(file);
+      return { episode, operation: "stagnated" };
+    }
     episode.activationCount += 1;
+    episode.cognitiveMoves = [...episode.cognitiveMoves, input.cognitiveMove].slice(-8);
+    episode.stagnationCount = 0;
+    episode.requiredNextMoves = [];
     episode.updatedAt = now;
     episode.causalTraceIds = [...new Set([...episode.causalTraceIds, ...input.causalTraceIds])];
     episode.evidence.push(...input.evidence);
     episode.evidence = episode.evidence.slice(-50);
     if (input.stimulusId) episode.distinctStimulusIds = [...new Set([...episode.distinctStimulusIds, input.stimulusId])];
     let operation: ThoughtIntegrationOperation = "supported";
-    if (contradictsPrior(input.content)) {
+    if (contradiction) {
       episode.evidence.push(...input.evidence.map((item) => ({ ...item, relation: "contradicts" as const })));
       episode.revisions.push({ previousContent: episode.content, content: input.content,
         reason: "new workspace content contradicted the prior interpretation", revisedAt: now });
@@ -96,6 +122,20 @@ export class ThoughtEpisodeStore {
     file.updatedAt = now;
     await this.save(file);
     return { episode, operation };
+  }
+
+  async guidanceForWorkspace(causalTraceIds: string[]): Promise<string | undefined> {
+    const file = await this.load();
+    const match = file.episodes
+      .filter((episode) => !["dissolved", "superseded"].includes(episode.state))
+      .map((episode) => ({ episode, overlap: jaccard(causalTraceIds, episode.causalTraceIds) }))
+      .filter((entry) => entry.overlap >= 0.5 && entry.episode.stagnationCount > 0)
+      .sort((a, b) => b.overlap - a.overlap || b.episode.updatedAt - a.episode.updatedAt)[0]?.episode;
+    if (!match) return undefined;
+    return `This concern has stalled ${match.stagnationCount} time(s). The last stable thought was:\n${match.content.slice(0, 600)}\n`
+      + `Do not restate or further explain that conclusion. Continue only by adding grounded evidence, testing a counterexample, `
+      + `designing a falsifiable experiment, making a concrete priority decision, or explicitly releasing the concern. `
+      + `Preferred cognitive moves: ${match.requiredNextMoves.join(", ")}. If none is justified, output NO_THOUGHT.`;
   }
 
   async supersedeRelated(resolutionText: string, evidenceId?: string): Promise<ThoughtEpisode[]> {

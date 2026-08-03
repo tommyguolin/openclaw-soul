@@ -635,7 +635,6 @@ function analyzeDesires(desires: Desire[]): DetectedThoughtOpportunity[] {
   return opportunities;
 }
 
-const DAILY_HELP_MINIMUM_PER_DAY = 10;
 const DAILY_HELP_BASELINE_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const DAILY_HELP_TOPIC_REST_MS = 6 * 60 * 60 * 1000;
 
@@ -805,7 +804,6 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
     actionParams: {
       dailyHelp: true,
       dailyHelpSequence: sequence,
-      dailyHelpMinimum: DAILY_HELP_MINIMUM_PER_DAY,
       newImmediateEvidence,
       dailyHelpKind: focus.kind,
       dailyHelpContext: focusText,
@@ -1196,7 +1194,7 @@ export function isDiversityExemptOpportunity(
   if (opportunity.type === "threat-warning") return true;
   if (opportunity.type === "help-offer"
     && opportunity.suggestedAction === "proactive-check-in"
-    && /^(?:Daily|New evidence) proactive help/.test(opportunity.triggerDetail)) {
+    && /^New evidence proactive help/.test(opportunity.triggerDetail)) {
     return true;
   }
   const action = opportunity.suggestedAction;

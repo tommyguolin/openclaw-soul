@@ -167,6 +167,24 @@ test("expression feedback keeps observations separate and no-reply neutral", asy
   assert.equal(adapted.policy.minimumAgeMultiplier > 1, true);
 });
 
+test("adaptive feedback slows cadence after repeated no-reply without rating content negatively", async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-expression-pacing-"));
+  const store = new ExpressionFeedbackStore(path.join(dir, "feedback.json"), "adaptive");
+  for (let index = 0; index < 3; index += 1) {
+    await store.observeNoReply({
+      id: `proposal-${index}`, sourceType: "thought", sourceId: `thought-${index}`,
+      content: "A grounded proactive suggestion", reason: "mature thought",
+      status: "sent", createdAt: Date.now(), evaluatedAt: Date.now(),
+    });
+  }
+  const state = await store.load();
+  assert.equal(state.policy.samples, 0);
+  assert.equal(state.policy.valueThresholdDelta, 0);
+  assert.ok(state.policy.minimumAgeMultiplier > 1);
+  assert.ok(state.policy.interruptionCost > 0.5);
+  assert.equal(state.events.every((event) => event.inference.label === "unclear"), true);
+});
+
 test("seven-day proactive help quality separates useful, negative, engaged, and unknown outcomes", () => {
   const now = Date.now();
   const proposals = [

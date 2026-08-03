@@ -143,6 +143,7 @@ export class CognitionRunner {
           ...(workspace.silenceReason ? { silenceReason: workspace.silenceReason } : {}),
           ...(workspace.expansion ? { expansion: workspace.expansion } : {}),
           ...(workspace.origin ? { origin: workspace.origin } : {}),
+          ...(workspace.selectionDiagnostics ? { selectionDiagnostics: workspace.selectionDiagnostics } : {}),
         },
         emergence,
       };

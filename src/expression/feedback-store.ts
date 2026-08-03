@@ -33,8 +33,12 @@ export class ExpressionFeedbackStore {
     try {
       const parsed = JSON.parse(await fs.promises.readFile(this.filePath, "utf8")) as Partial<ExpressionFeedbackStoreFile>;
       if (parsed.version === 1 && Array.isArray(parsed.events)) {
-        return { version: 1, updatedAt: Number(parsed.updatedAt) || Date.now(), events: parsed.events,
+        const file = { version: 1 as const, updatedAt: Number(parsed.updatedAt) || Date.now(), events: parsed.events,
           policy: { ...DEFAULT_POLICY, ...parsed.policy } };
+        // Upgrade existing adaptive stores immediately; historical no-reply
+        // evidence should affect pacing without being relabeled as rejection.
+        if (this.mode === "adaptive") this.adaptPacing(file, ["no-reply-window"]);
+        return file;
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -74,9 +78,37 @@ export class ExpressionFeedbackStore {
     file.events.push(event);
     file.events = file.events.slice(-1000);
     if (this.mode === "adaptive" && inference.confidence >= 0.7) this.adapt(file.policy, inference.label);
+    if (this.mode === "adaptive") this.adaptPacing(file, inference.observations);
     file.updatedAt = Date.now();
     await this.save(file);
     return event;
+  }
+
+  private adaptPacing(file: ExpressionFeedbackStoreFile, observations: ExpressionFeedbackEvent["observations"]): void {
+    if (observations.includes("reply-related")) {
+      file.policy.minimumAgeMultiplier = Math.max(0.75, file.policy.minimumAgeMultiplier - 0.15);
+      return;
+    }
+    if (!observations.includes("no-reply-window")) return;
+    let unansweredStreak = 0;
+    for (const event of [...file.events].reverse()) {
+      if (!event.observations.includes("no-reply-window")) break;
+      unansweredStreak += 1;
+    }
+    // Silence says nothing reliable about content quality. It does say that
+    // interruption cadence has no evidence of being welcome, so only adjust
+    // timing, slowly, after repeated unanswered outreach.
+    const pacingStep = Math.floor(unansweredStreak / 3);
+    if (pacingStep > 0) {
+      file.policy.minimumAgeMultiplier = Math.max(
+        file.policy.minimumAgeMultiplier,
+        Math.min(2.5, 1 + pacingStep * 0.15),
+      );
+      file.policy.interruptionCost = Math.max(
+        file.policy.interruptionCost,
+        Math.min(1, 0.5 + pacingStep * 0.04),
+      );
+    }
   }
 
   private adapt(policy: AdaptiveExpressionPolicyState, label: ExpressionFeedbackEvent["inference"]["label"]): void {

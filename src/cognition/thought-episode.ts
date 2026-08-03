@@ -24,6 +24,9 @@ export interface ThoughtEpisode {
   causalTraceIds: string[];
   evidence: ThoughtEvidence[];
   revisions: ThoughtRevision[];
+  cognitiveMoves: string[];
+  stagnationCount: number;
+  requiredNextMoves: string[];
   activationCount: number;
   distinctStimulusIds: string[];
   createdAt: number;

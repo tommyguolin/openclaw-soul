@@ -57,6 +57,26 @@ test("workspace records pre-generation silence for diffuse weak activation", () 
   assert.equal(workspace.silenceReason, "insufficient-activation-structure");
 });
 
+test("durable endogenous structure forms a workspace at production-scale activation", () => {
+  const traces = buildActiveSet(ego([
+    memory("blocked-a", "The deployment remains blocked by a timeout error"),
+    memory("blocked-b", "The same deployment timeout keeps recurring"),
+  ]), new Map());
+  let states = new Map();
+  let workspace = buildCognitiveWorkspace([], 0);
+  for (let cycle = 0; cycle < 5; cycle += 1) {
+    const now = 24 * 60 * 60_000 + cycle * 30 * 60_000;
+    const results = updateActivations({ traces, states, now, random: () => 1,
+      config: { maxTemporalInput: 0 } });
+    states = new Map(results.map((result) => [result.trace.id, result.state]));
+    workspace = buildCognitiveWorkspace(results, now);
+  }
+  assert.equal(workspace.allowEmergence, true);
+  assert.equal(workspace.origin, "endogenous");
+  assert.equal(workspace.items[0]?.trace.sourceId, "blocked-a");
+  assert.equal(workspace.selectionDiagnostics?.candidates[0]?.eligible, true);
+});
+
 test("an unresolved trace accumulates endogenous activation across idle cycles", () => {
   const traces = buildActiveSet(ego([memory("stuck", "The deployment remains blocked by a timeout error")]), new Map());
   let states = new Map();

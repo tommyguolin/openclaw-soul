@@ -2348,8 +2348,6 @@ async function executeProactiveCheckIn(
     ? thought.actionParams.dailyHelpAngle : "";
   const dailyHelpSequence = typeof thought.actionParams?.dailyHelpSequence === "number"
     ? thought.actionParams.dailyHelpSequence : 0;
-  const dailyHelpMinimum = typeof thought.actionParams?.dailyHelpMinimum === "number"
-    ? thought.actionParams.dailyHelpMinimum : 0;
   const newImmediateEvidence = thought.actionParams?.newImmediateEvidence === true;
 
   if (!llmGenerator) {
@@ -2362,7 +2360,7 @@ async function executeProactiveCheckIn(
   const prompt = `You are a capable AI assistant contacting the user proactively.
 
 **Reason for check-in**: ${thought.motivation || thought.triggerDetail}
-${dailyHelp ? `**Today's proactive help sequence**: ${dailyHelpSequence} (minimum target ${dailyHelpMinimum}, no maximum)\n**Selected help focus**: ${dailyHelpKind}: ${dailyHelpContext}\n**Required distinct angle**: ${dailyHelpAngle}` : ""}
+${dailyHelp ? `**Today's proactive help sequence**: ${dailyHelpSequence} (an opportunity, never a quota)\n**Selected help focus**: ${dailyHelpKind}: ${dailyHelpContext}\n**Required distinct angle**: ${dailyHelpAngle}` : ""}
 **What you know about the user**: ${userFacts}
 **Recent conversation snippets**: ${recentInteractions || "none"}
 **Your current needs**: ${needsSummary}
@@ -2379,6 +2377,9 @@ Write a proactive message that is useful on receipt. Requirements:
 5. Don't ask permission or offer menus
 6. Be warm and natural, but let usefulness determine the necessary length
 7. Write in the user's language
+8. When the focus is a goal, decision, or ongoing project, act like a thoughtful mentor: state the consequential tradeoff, recommend one direction, give the reason, and name one concrete next action or decision checkpoint
+9. Distinguish observed facts from inference. Name the evidence that would change the recommendation
+10. If there is no decision-changing information beyond previous outreach, output NO_MESSAGE instead of filling a schedule
 
 Output the message directly, no explanation.`;
 

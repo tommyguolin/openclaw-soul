@@ -81,6 +81,11 @@ export interface ActivationConfig {
   baseWorkspaceThreshold: number;
   workspaceDeviationFactor: number;
   hardDominantThreshold: number;
+  /** A durable endogenous concern may enter attention below the external
+   * stimulus threshold when independent mechanisms keep reactivating it. */
+  endogenousDominantThreshold: number;
+  endogenousClusterThreshold: number;
+  minEndogenousMechanisms: number;
   maxWorkspaceItems: number;
   maxActiveSetSize: number;
   maxEndogenousUnresolved: number;
@@ -118,6 +123,9 @@ export const DEFAULT_ACTIVATION_CONFIG: ActivationConfig = {
   baseWorkspaceThreshold: 0.45,
   workspaceDeviationFactor: 0.8,
   hardDominantThreshold: 0.68,
+  endogenousDominantThreshold: 0.12,
+  endogenousClusterThreshold: 0.08,
+  minEndogenousMechanisms: 2,
   maxWorkspaceItems: 4,
   maxActiveSetSize: 120,
   maxEndogenousUnresolved: 3,
@@ -190,6 +198,24 @@ export interface CognitiveWorkspace {
   silenceReason?: string;
   expansion?: AssociativeExpansionSummary;
   origin?: "external" | "endogenous";
+  selectionDiagnostics?: WorkspaceSelectionDiagnostics;
+}
+
+export interface WorkspaceSelectionCandidateDiagnostic {
+  traceId: string;
+  sourceId: string;
+  activation: number;
+  mechanisms: ActivationMechanism[];
+  eligible: boolean;
+  rejectionReason?: "resolved" | "below-threshold" | "insufficient-mechanism-diversity" | "incoherent-cluster";
+}
+
+export interface WorkspaceSelectionDiagnostics {
+  dynamicThreshold: number;
+  hardDominantThreshold: number;
+  endogenousDominantThreshold: number;
+  endogenousClusterThreshold: number;
+  candidates: WorkspaceSelectionCandidateDiagnostic[];
 }
 
 export interface ActivationStateFile {
@@ -221,6 +247,7 @@ export interface CognitionCycleRecord {
     silenceReason?: string;
     expansion?: AssociativeExpansionSummary;
     origin?: "external" | "endogenous";
+    selectionDiagnostics?: WorkspaceSelectionDiagnostics;
   };
   emergence: {
     called: boolean;

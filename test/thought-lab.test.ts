@@ -274,7 +274,7 @@ test("timed laboratory simulation advances a virtual day without waiting or muta
   }
 });
 
-test("a quiet virtual week meets the proactive-help floor without a daily cap", async () => {
+test("a quiet virtual week permits frequent grounded help without a daily quota", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-soul-lab-week-"));
   const storePath = path.join(dir, "ego.json");
   const startTime = Date.UTC(2026, 6, 24, 0, 0, 0);
@@ -322,7 +322,7 @@ test("a quiet virtual week meets the proactive-help floor without a daily cap", 
   }
 });
 
-test("virtual timeline keeps the proactive-help baseline without imposing a daily cap", async () => {
+test("virtual timeline suppresses schedule-only repetition while new evidence unlocks progress", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-soul-lab-episode-"));
   const storePath = path.join(dir, "ego.json");
   const startTime = Date.UTC(2026, 6, 24, 0, 0, 0);
@@ -363,7 +363,8 @@ test("virtual timeline keeps the proactive-help baseline without imposing a dail
     const relationshipHours = result.records
       .filter((record) => record.thoughtType === "help-offer")
       .map((record) => record.elapsedMinutes / 60);
-    assert.deepEqual(relationshipHours, [0, 12, 24, 36, 48, 60, 72]);
+    assert.deepEqual(relationshipHours, [0, 24, 36, 48, 60, 72]);
+    assert.equal(relationshipHours.includes(12), false);
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true });
   }

@@ -35,8 +35,8 @@ Set `expressionFrequency` separately when you want accelerated cognition without
 accelerated user-visible messages. Values below `0.5` enter observation-test
 mode: thought budgets are higher and action cooldowns are shorter. Gateway
 startup remains silent until Soul has grounded user value. Optional content
-discovery retains topic-family rest; the proactive-help baseline is separately
-driven by delivered messages and fresh evidence.
+discovery retains topic-family rest; proactive-help eligibility is separately
+driven by delivered messages and fresh evidence, and never creates a speaking quota.
 
 | Value | Behavior |
 |-------|----------|
@@ -155,7 +155,7 @@ Controls feedback for proactive Expression Proposals and requires `cognitionMode
 
 - `legacy` creates no feedback state and preserves the existing expression policy.
 - `observe` records objective observations separately from inferred feedback, but does not alter expression decisions.
-- `adaptive` applies only high-confidence explicit feedback to the minimum expression age, interruption cost, and value threshold. It cannot alter memory activation, private thought emergence, factual evidence requirements, or action permissions.
+- `adaptive` applies high-confidence explicit feedback to expression timing and value thresholds. Repeated no-reply windows remain content-neutral but slowly increase pacing distance; a related reply relaxes that distance again. It cannot alter memory activation, private thought emergence, factual evidence requirements, or action permissions.
 
 A missing reply window is stored as `no-reply-window` with an `unclear` inference and does not count as negative feedback. Feedback state is stored in `~/.openclaw/soul/expression-feedback.json`. In primary mode with `expressionPolicy=observe` or `adaptive`, Soul logs a rolling seven-day proactive-help summary with sent, confirmed-helpful, engaged, negative, unknown, and feedback-coverage counts. Set the option back to `legacy` for an immediate policy rollback.
 
@@ -173,12 +173,11 @@ After every inbound message, Soul enforces a two-minute active-conversation
 quiet period. During this window its background cycle, private LLM calls, and
 proactive messages are deferred; normal assistant replies are unaffected.
 
-There is no daily message quota or once-per-day expression cap. Soul maintains
-a roughly two-hour grounded-help baseline (about twelve opportunities per full
-day, so the daily minimum is not dependent on one narrow time window). New task
-results and grounded findings may trigger additional contact without waiting
-for that baseline. Failed or quality-rejected attempts do not count as delivered
-help. Every outbound message must still be non-duplicative, useful, factually
+There is no daily message quota, daily minimum, or once-per-day expression cap.
+Roughly every two hours Soul may review grounded context for a distinct,
+decision-changing angle. This is an eligibility opportunity, not a requirement
+to speak: no information gain means silence. New task results and grounded
+findings may trigger contact immediately. Every outbound message must still be non-duplicative, useful, factually
 supported, safe, and outside the active-conversation quiet period.
 When multiple grounded topics are available, a topic delivered in the previous
 six hours rests so another project or need can receive attention. This is topic

@@ -346,10 +346,11 @@ without conflating them with production timing.
 Optional private thoughts are accepted only when they add information. Reworded
 conclusions, repeated cognitive moves for the same opportunity family, and
 empty intentions to help or share become natural silence. User-visible proactive
-help follows a separate delivery contract: grounded context is rotated through
-distinct analytical angles on a roughly two-hour baseline (at least about ten
-opportunities per day), while newly completed tasks and grounded findings can
-trigger additional outreach immediately. There is no daily count ceiling.
+help follows a separate delivery contract: roughly every two hours Soul may
+review grounded context for a distinct, decision-changing angle, but the timer
+is an opportunity rather than a quota. No information gain means silence, while
+newly completed tasks and grounded findings can trigger outreach immediately.
+There is no daily minimum or count ceiling.
 Every generated message still passes factuality, usefulness, semantic-quality,
 similarity, active-conversation, and channel-delivery gates.
 
