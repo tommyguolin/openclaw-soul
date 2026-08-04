@@ -15,6 +15,8 @@ import type {
   ActionType,
   MaintenanceBacklogItem,
 } from "./types.js";
+import { activeDesires } from "./self-awareness.js";
+import { buildMentorGuidanceCandidate } from "./user-model.js";
 import { adjustProbability } from "./behavior-log.js";
 import { generateAdjacentContentIdeas, MEANINGLESS_QUERIES } from "./action-executor.js";
 import { buildGoalPath, selectPrimaryGoal } from "./goal-system.js";
@@ -275,7 +277,7 @@ function summarizeGoalAlignment(ego: EgoState, spec: MaintenanceSignalSpec): { g
     .map((goal) => goal.title)
     .slice(0, 4);
 
-  const matchedPrefs = (ego.userPreferences ?? [])
+  const matchedPrefs = (ego.userPreferences ?? []).filter((preference) => preference.validity !== "superseded")
     .filter((pref) => scoreGoalAlignment(`${pref.aspect} ${pref.preference}`, spec.goalHints) > 0)
     .map((pref) => pref.preference)
     .slice(0, 3);
@@ -505,7 +507,7 @@ function isDeprioritizedTopicPreference(text: string): boolean {
 }
 
 function buildTopicFocusProfile(ego: EgoState): TopicFocusProfile {
-  const topicPrefs = [...(ego.userPreferences ?? [])]
+  const topicPrefs = [...(ego.userPreferences ?? []).filter((preference) => preference.validity !== "superseded")]
     .filter((p) => p.aspect === "topic_preference" && p.confidence >= 0.4)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   const deprioritized = uniqueTopics(
@@ -620,7 +622,7 @@ function analyzeGoals(goals: Goal[]): DetectedThoughtOpportunity[] {
 function analyzeDesires(desires: Desire[]): DetectedThoughtOpportunity[] {
   const opportunities: DetectedThoughtOpportunity[] = [];
 
-  const highDesires = desires.filter((d) => d.intensity > 70 && !d.fulfilledAt);
+  const highDesires = activeDesires(desires).filter((d) => d.intensity > 70);
   for (const desire of highDesires) {
     opportunities.push({
       type: "meaning-quest",
@@ -630,6 +632,7 @@ function analyzeDesires(desires: Desire[]): DetectedThoughtOpportunity[] {
       source: "system-monitor",
       relatedNeeds: desire.satisfies,
       motivation: `I have a strong desire: ${desire.content}, it drives me`,
+      actionParams: { desireId: desire.id },
     });
   }
 
@@ -1106,7 +1109,7 @@ function hasAutonomousExecutionContext(text: string, ego: EgoState): boolean {
     ...(ego.recentUserMessages ?? []).slice(-8),
     ...(ego.goals ?? []).filter((g) => g.status === "active").map((g) => `${g.title} ${g.description}`),
     ...activeUserFacts(ego).filter((f) => f.confidence >= 0.6).map((f) => f.content),
-    ...(ego.userPreferences ?? []).filter((p) => p.confidence >= 0.5).map((p) => p.preference),
+    ...(ego.userPreferences ?? []).filter((p) => p.validity !== "superseded" && p.confidence >= 0.5).map((p) => p.preference),
   ].join(" ");
 
   return isExecutionDirective(contextText) ||
@@ -1755,7 +1758,7 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
     .filter((f) => !matchesAnyTopic(f.content, topicFocus.deprioritized))
     .slice(0, 5);
   const topicPrefs = (ego.userPreferences ?? [])
-    .filter((p) => p.aspect === "topic_preference" && p.confidence >= 0.4)
+    .filter((p) => p.validity !== "superseded" && p.aspect === "topic_preference" && p.confidence >= 0.4)
     .slice(0, 3);
 
   if ((userInterests.length > 0 || topicFocus.active.length > 0)
@@ -1868,8 +1871,35 @@ function analyzeContextualTriggers(
     const contextualNow = ego.lastInteractionTime && Number.isFinite(ctx.timeSinceLastInteraction)
       ? ego.lastInteractionTime + ctx.timeSinceLastInteraction
       : Date.now();
+    const guidance = buildMentorGuidanceCandidate(ego, contextualNow);
     const dailyHelp = buildDailyHelpOpportunity(ego, contextualNow);
-    if (dailyHelp) opportunities.push(dailyHelp);
+    if (dailyHelp && (!guidance || dailyHelp.actionParams?.newImmediateEvidence === true)) opportunities.push(dailyHelp);
+    if (guidance) {
+      opportunities.push({
+        type: "help-offer",
+        trigger: "opportunity",
+        triggerDetail: `Longitudinal guidance opportunity for ${guidance.goal}; evidence: ${guidance.evidence.join("; ")}`,
+        priority: 98,
+        source: "user-interaction",
+        relatedNeeds: ["connection", "meaning"],
+        motivation: "Several independently confirmed user patterns may change the best next direction for an active goal.",
+        suggestedAction: "proactive-check-in",
+        actionParams: {
+          mentorGuidance: true,
+          guidanceKey: guidance.guidanceKey,
+          guidancePatternIds: guidance.patternIds,
+          guidanceGoalId: guidance.goalId,
+          guidanceGoal: guidance.goal,
+          guidanceEvidence: guidance.evidence,
+          guidanceConfidence: guidance.confidence,
+          dailyHelp: true,
+          dailyHelpKind: "longitudinal guidance",
+          dailyHelpContext: guidance.goal,
+          dailyHelpAngle: "connect confirmed long-term patterns to one reversible next action",
+          newImmediateEvidence: false,
+        },
+      });
+    }
   }
 
   // --- Self-improvement goal trigger ---
@@ -1885,7 +1915,7 @@ function analyzeContextualTriggers(
       (f) => f.confidence >= 0.8 && /优化|改进|自我改进|observe.*log|自主|self[- ]?improv|improv(?:e|ing|ement)?|autonom(?:ous|ously)|proactive.*optim|human[- ]like|更主动|更像人/i.test(f.content),
     );
     const hasImprovePref = (ego.userPreferences ?? []).some(
-      (p) => p.confidence >= 0.8 && /优化|improve|self.?improv|proactive|active|interactive/i.test(p.preference),
+      (p) => p.validity !== "superseded" && p.confidence >= 0.8 && /优化|improve|self.?improv|proactive|active|interactive/i.test(p.preference),
     );
     const maintenanceFocuses = buildMaintenanceBacklog(ego);
     const topFocus = maintenanceFocuses[0];
@@ -2824,7 +2854,7 @@ async function generateLLMThoughtPrompt(
 
   // Inject user preferences so the LLM can align thoughts to user style
   const activePrefs = (ego.userPreferences ?? [])
-    .filter((p) => p.confidence >= 0.4)
+    .filter((p) => p.validity !== "superseded" && p.confidence >= 0.4)
     .sort((a, b) => b.confidence - a.confidence)
     .slice(0, 6);
   const userPrefsSummary = activePrefs.length > 0
@@ -2988,7 +3018,7 @@ async function generateProactiveMessagePromptLLM(
 
   // Include user preferences so proactive messages align to user style
   const activePrefs = (ego.userPreferences ?? [])
-    .filter((p) => p.confidence >= 0.4)
+    .filter((p) => p.validity !== "superseded" && p.confidence >= 0.4)
     .sort((a, b) => b.confidence - a.confidence)
     .slice(0, 5);
   const prefsInfo = activePrefs.length > 0

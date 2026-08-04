@@ -105,6 +105,12 @@ import { summarizeProactiveHelpQuality } from "./expression/feedback.js";
 import { ThoughtEpisodeStore, resolveThoughtEpisodeStorePath } from "./cognition/thought-store.js";
 import { buildUserLanguageInstruction, supportsLocalMessageTemplate } from "./language-context.js";
 import { buildGoalSystemSummary, recomputeGoalState } from "./goal-system.js";
+import {
+  applyGuidanceFeedback,
+  recordGuidanceDelivery,
+  refreshUserModel,
+  type MentorGuidanceCandidate,
+} from "./user-model.js";
 
 const log = createSoulLogger("thought-service");
 type LLMBudgetLane = "critical" | "action" | "thought" | "shadow";
@@ -2613,8 +2619,8 @@ export class ThoughtService {
   private async recordExpressionOutcome(
     thought: Thought,
     actionResult: Awaited<ReturnType<typeof executeThoughtAction>>,
-  ): Promise<void> {
-    if (!this.expressionStore || !this.tracksUserVisibleExpression(thought.actionType)) return;
+  ): Promise<string | undefined> {
+    if (!this.expressionStore || !this.tracksUserVisibleExpression(thought.actionType)) return undefined;
     const existingProposalId = typeof thought.actionParams?.expressionProposalId === "string"
       ? thought.actionParams.expressionProposalId : undefined;
     const expressed = this.actionResultWasExpressed(actionResult);
@@ -2636,6 +2642,7 @@ export class ThoughtService {
       expressed,
       expressed ? undefined : this.expressionWithheldReason(actionResult),
     );
+    return proposalId;
   }
 
   private latestSentExpression(proposals: Awaited<ReturnType<ExpressionStore["load"]>>["proposals"]) {
@@ -2765,8 +2772,9 @@ export class ThoughtService {
       return undefined;
     }
 
+    let expressionProposalId: string | undefined;
     try {
-      await this.recordExpressionOutcome(thought, actionResult);
+      expressionProposalId = await this.recordExpressionOutcome(thought, actionResult);
     } catch (err) {
       log.warn(`Expression outcome tracking failed for ${thought.actionType}: ${String(err)}`);
     }
@@ -2793,6 +2801,40 @@ export class ThoughtService {
             if (delta.need in e.needs) {
               const need = e.needs[delta.need as keyof EgoNeeds];
               need.current = Math.max(0, Math.min(need.ideal, need.current + delta.delta));
+            }
+          }
+          if (thought.actionParams?.mentorGuidance === true && this.actionResultWasExpressed(actionResult)) {
+            const patternIds = Array.isArray(thought.actionParams.guidancePatternIds)
+              ? thought.actionParams.guidancePatternIds.filter((item): item is string => typeof item === "string")
+              : [];
+            const evidence = Array.isArray(thought.actionParams.guidanceEvidence)
+              ? thought.actionParams.guidanceEvidence.filter((item): item is string => typeof item === "string")
+              : [];
+            const guidanceKey = typeof thought.actionParams.guidanceKey === "string" ? thought.actionParams.guidanceKey : "";
+            const goal = typeof thought.actionParams.guidanceGoal === "string" ? thought.actionParams.guidanceGoal : "";
+            if (guidanceKey && goal && patternIds.length >= 2) {
+              const candidate: MentorGuidanceCandidate = {
+                guidanceKey,
+                patternIds,
+                ...(typeof thought.actionParams.guidanceGoalId === "string"
+                  ? { goalId: thought.actionParams.guidanceGoalId } : {}),
+                goal,
+                evidence,
+                confidence: typeof thought.actionParams.guidanceConfidence === "number"
+                  ? thought.actionParams.guidanceConfidence : 0,
+              };
+              const output = typeof actionResult.result.result === "string" ? actionResult.result.result : thought.content;
+              recordGuidanceDelivery(e, candidate, output, expressionProposalId);
+            }
+          }
+          const desireId = typeof thought.actionParams?.desireId === "string" ? thought.actionParams.desireId : undefined;
+          const actionOutput = typeof actionResult.result.result === "string" ? actionResult.result.result : "";
+          const madeProgress = actionResult.result.success && !/^(?:skipped-|cooldown$|no-)/i.test(actionOutput);
+          if (desireId && madeProgress) {
+            const desire = e.desires.find((item) => item.id === desireId);
+            if (desire) {
+              desire.lastActedAt = Date.now();
+              desire.outcomeScore = Math.min(1, (desire.outcomeScore ?? 0) + 0.1);
             }
           }
           return e;
@@ -3460,6 +3502,7 @@ export class ThoughtService {
       await updateEgoStore(this.storePath, (ego) => {
         ego.userFacts = allFacts;
         updateRelationshipProfile(ego);
+        refreshUserModel(ego);
         recomputeGoalState(ego);
 
         // Progress goal "Know the User" based on accumulated user facts
@@ -3621,7 +3664,20 @@ Do not translate or answer the message.`;
       }
 
       const allPrefs = [...existingPrefs];
+      const singletonAspects = new Set([
+        "response_length", "communication_style", "interaction_frequency", "question_style",
+        "feedback_preference", "tone", "work_style", "decision_style", "constraint", "wellbeing",
+      ]);
       for (const pref of newPrefs) {
+        if (singletonAspects.has(pref.aspect)) {
+          for (const previous of allPrefs) {
+            if (previous.aspect !== pref.aspect || previous.id === pref.id || previous.validity === "superseded") continue;
+            previous.validity = "superseded";
+            previous.supersededAt = pref.updatedAt;
+            previous.supersededById = pref.id;
+          }
+        }
+        pref.validity = "active";
         const existingIndex = allPrefs.findIndex(
           (p) => p.aspect === pref.aspect && p.preference === pref.preference,
         );
@@ -3635,6 +3691,7 @@ Do not translate or answer the message.`;
       await updateEgoStore(this.storePath, (ego) => {
         ego.userPreferences = allPrefs;
         updateRelationshipProfile(ego);
+        refreshUserModel(ego);
         return ego;
       });
 
@@ -3703,6 +3760,13 @@ Please extract user-specific information about themselves, such as:
 - habits/preferences (habit)
 - projects/goals (project)
 - tech stack (tech_stack)
+- stable personality tendencies stated by the user (personality)
+- recurring work method (work_style)
+- recurring decision method (decision_style)
+- personal values and principles (value)
+- durable goals distinct from one-time tasks (goal)
+- real constraints on time, energy, resources, or responsibility (constraint)
+- stable wellbeing or health context the user wants considered (wellbeing)
 - name (name)
 - company (company)
 
@@ -3756,6 +3820,11 @@ Please analyze and extract preferences of the following types:
 7. topic preference (topic_preference), including:
    - current topics the user explicitly wants to focus on
    - topics the user no longer wants, wants less of, or says are not needed
+8. recurring work style (work_style)
+9. recurring decision style (decision_style)
+10. stated value or principle (value)
+11. durable constraint (constraint)
+12. wellbeing preference the user wants considered (wellbeing)
 
 Only return preferences that can genuinely improve the conversation experience.
 For every preference, classify direction by meaning regardless of language: "prefer" or "avoid".
@@ -3917,12 +3986,16 @@ If there are no new preferences, return an empty array: []`;
       const expressions = await this.expressionStore.load();
       const proposal = this.latestSentExpression(expressions.proposals);
       if (proposal) {
-        await this.expressionFeedbackStore.observeReply(
+        const feedback = await this.expressionFeedbackStore.observeReply(
           proposal,
           userMessage,
           classifiedMemory.sourceMessageId || classifiedMemory.id,
           signals,
         );
+        await updateEgoStore(this.storePath, (ego) => {
+          applyGuidanceFeedback(ego, proposal.id, feedback.inference.label);
+          return ego;
+        });
       }
     }
   }
@@ -3954,6 +4027,11 @@ If there are no new preferences, return an empty array: []`;
         "feedback_preference",
         "tone",
         "topic_preference",
+        "work_style",
+        "decision_style",
+        "value",
+        "constraint",
+        "wellbeing",
       ]);
 
       return parsed.filter(

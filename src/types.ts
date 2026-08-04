@@ -109,6 +109,14 @@ export interface Desire {
   originThemeId?: string;
   /** Distinct durable evidence supporting an experience-born desire. */
   evidenceIds?: string[];
+  /** Lifecycle separates the long-term library from the small active working set. */
+  status?: "active" | "dormant" | "archived" | "fulfilled";
+  confidence?: number;
+  priority?: number;
+  lastReinforcedAt?: number;
+  lastActedAt?: number;
+  outcomeScore?: number;
+  contradictedBy?: string[];
 }
 
 export interface Fear {
@@ -144,6 +152,9 @@ export interface UserPreference {
   timesObserved: number;
   /** Language-independent stance supplied by the model. */
   direction?: "prefer" | "avoid";
+  validity?: "active" | "superseded";
+  supersededAt?: number;
+  supersededById?: string;
 }
 
 export interface EgoNeed {
@@ -247,6 +258,8 @@ export interface SelfTheme {
   weight: number;
   lastSeenAt: number;
   evidenceIds: string[];
+  sourceKind?: "fact" | "preference";
+  sourceCategory?: string;
 }
 
 /** A persistent, evidence-based self model. It does not claim subjective experience. */
@@ -265,6 +278,48 @@ export interface SelfAnchor {
   lastReflectionAt: number | null;
   /** Incremented whenever a new desire crystallizes from experience. */
   desiresBornFromExperience: number;
+}
+
+export type UserPatternDimension =
+  | "personality"
+  | "habit"
+  | "work-style"
+  | "decision-style"
+  | "value"
+  | "goal"
+  | "constraint"
+  | "wellbeing"
+  | "communication";
+
+export interface UserPattern {
+  id: string;
+  dimension: UserPatternDimension;
+  statement: string;
+  confidence: number;
+  evidenceIds: string[];
+  firstSeenAt: number;
+  lastSeenAt: number;
+  status: "hypothesis" | "confirmed" | "superseded";
+}
+
+export interface GuidanceRecord {
+  id: string;
+  guidanceKey: string;
+  patternIds: string[];
+  goalId?: string;
+  recommendation: string;
+  evidenceSummary: string[];
+  expressionProposalId?: string;
+  status: "proposed" | "engaged" | "adopted" | "rejected" | "unknown";
+  outcomeScore: number;
+  createdAt: number;
+  feedbackAt?: number;
+}
+
+export interface UserLongTermModel {
+  patterns: UserPattern[];
+  guidanceHistory: GuidanceRecord[];
+  lastUpdatedAt: number;
 }
 
 export interface MentalContext {
@@ -439,6 +494,8 @@ export interface EgoState {
   memories: SoulMemory[];
   userFacts: UserFact[];
   userPreferences: UserPreference[];
+  /** Evidence-based longitudinal understanding used for calibrated guidance. */
+  userModel: UserLongTermModel;
   personality: PersonalityTraits;
   personalityProfile: PersonalityProfile;
   relationshipProfile: RelationshipProfile;

@@ -9,6 +9,7 @@ import {
   updateSelfAnchorFromMemory,
 } from "./self-awareness.js";
 import type { Desire, EgoState, SelfTheme, UserFact, UserPreference } from "./types.js";
+import { buildMentorGuidanceCandidate } from "./user-model.js";
 
 type TimedEvent = { atDay: number; note?: string };
 
@@ -68,6 +69,7 @@ interface CompactDesire {
   intensity: number;
   originThemeId?: string;
   evidenceIds: string[];
+  status?: Desire["status"];
 }
 
 export interface SelfLabSnapshot {
@@ -92,6 +94,12 @@ export interface SelfLabMetrics {
   eventCount: number;
   themeCount: number;
   experienceDesireCount: number;
+  activeExperienceDesires: number;
+  dormantExperienceDesires: number;
+  archivedExperienceDesires: number;
+  confirmedUserPatterns: number;
+  mentorGuidanceReady: boolean;
+  mentorGuidanceGoal: string | null;
   matchedThoughts: number;
   unmatchedThoughts: number;
   reflectionCount: number;
@@ -130,7 +138,7 @@ const BUILTIN_SCENARIOS: Record<string, SelfLabScenario> = {
       { atDay: 2, type: "preference", id: "communication-depth", aspect: "communication_style", preference: "direct and in-depth discussion", confidence: 0.9, timesObserved: 2 },
       { atDay: 3, type: "thought", content: "I should examine machine consciousness and Buddhist philosophy more carefully." },
       { atDay: 4, type: "thought", content: "The gateway retry timeout is five seconds." },
-      { atDay: 5, type: "fact", id: "project-soul", category: "project", content: "Build OpenClaw Soul into a proactive AI companion", confidence: 0.9, timesConfirmed: 2 },
+      { atDay: 5, type: "fact", id: "project-soul", category: "goal", content: "Build OpenClaw Soul into a proactive AI companion", confidence: 0.9, timesConfirmed: 2 },
     ],
   },
   "preference-reversal": {
@@ -155,6 +163,18 @@ const BUILTIN_SCENARIOS: Record<string, SelfLabScenario> = {
       { atDay: 14, type: "thought", content: "A temporary file was removed." },
     ],
   },
+  "mentor-readiness": {
+    name: "mentor-readiness",
+    description: "A year of durable goals, work habits, and decision preferences becomes calibrated guidance readiness.",
+    simulatedDays: 365,
+    events: [
+      { atDay: 0, type: "fact", id: "long-goal", category: "goal", content: "Build a reliable long-term AI companion", confidence: 0.95, timesConfirmed: 2 },
+      { atDay: 7, type: "fact", id: "work-method", category: "work_style", content: "Uses logs and tests before accepting a result", confidence: 0.92, timesConfirmed: 2 },
+      { atDay: 14, type: "preference", id: "decision-method", aspect: "decision_style", preference: "small reversible experiments before large commitments", confidence: 0.9, timesObserved: 2 },
+      { atDay: 60, type: "fact", id: "review-habit", category: "habit", content: "Reviews outcomes and adjusts the plan", confidence: 0.88, timesConfirmed: 2 },
+      { atDay: 180, type: "thought", content: "A reversible experiment with explicit acceptance criteria fits the long-term AI companion goal." },
+    ],
+  },
 };
 
 export function getBuiltinSelfLabScenario(name: string): SelfLabScenario | undefined {
@@ -173,6 +193,7 @@ function compactDesire(desire: Desire): CompactDesire {
     intensity: desire.intensity,
     ...(desire.originThemeId ? { originThemeId: desire.originThemeId } : {}),
     evidenceIds: [...(desire.evidenceIds ?? [])],
+    ...(desire.status ? { status: desire.status } : {}),
   };
 }
 
@@ -189,7 +210,7 @@ function selfFingerprint(ego: EgoState): string {
     reflectionCount: ego.selfAnchor.reflectionCount,
     lastReflectionAt: ego.selfAnchor.lastReflectionAt,
     born: ego.selfAnchor.desiresBornFromExperience,
-    desires: experienceDesires(ego),
+    desires: experienceDesires(ego).map(({ status: _status, ...desire }) => desire),
   });
 }
 
@@ -260,6 +281,8 @@ function calculateMetrics(
   const activeThemeIds = new Set(ego.selfAnchor.identitySummaryWeighted.map((theme) => theme.themeId));
   const orphanedExperienceDesires = born.filter((desire) => desire.originThemeId && !activeThemeIds.has(desire.originThemeId)).length;
   const driftCycles = snapshots.filter((snapshot) => snapshot.changedWithoutEvents).length;
+  const mentorCandidate = buildMentorGuidanceCandidate(ego, snapshots.at(-1)?.simulatedAt ?? Date.now());
+  const confirmedUserPatterns = (ego.userModel?.patterns ?? []).filter((pattern) => pattern.status === "confirmed").length;
   const reviewNeeded: string[] = [];
   if (duplicateOriginDesires > 0) reviewNeeded.push("duplicate experience desires share the same origin theme");
   if (orphanedExperienceDesires > 0) reviewNeeded.push("experience desires remain after their supporting theme disappeared");
@@ -273,6 +296,12 @@ function calculateMetrics(
     eventCount: scenario.events.length,
     themeCount: ego.selfAnchor.identitySummaryWeighted.length,
     experienceDesireCount: born.length,
+    activeExperienceDesires: born.filter((desire) => desire.status === "active").length,
+    dormantExperienceDesires: born.filter((desire) => desire.status === "dormant").length,
+    archivedExperienceDesires: born.filter((desire) => desire.status === "archived").length,
+    confirmedUserPatterns,
+    mentorGuidanceReady: Boolean(mentorCandidate),
+    mentorGuidanceGoal: mentorCandidate?.goal ?? null,
     matchedThoughts,
     unmatchedThoughts,
     reflectionCount: ego.selfAnchor.reflectionCount,
@@ -284,7 +313,7 @@ function calculateMetrics(
     promptInfluence: {
       persistentThemes: ego.selfAnchor.identitySummaryWeighted.slice(0, 5)
         .map((theme) => `${theme.label} (evidence=${theme.evidenceIds.length}, weight=${theme.weight.toFixed(2)})`),
-      experienceDesires: born.slice(0, 5).map((desire) => desire.content),
+      experienceDesires: born.filter((desire) => desire.status === "active").slice(0, 5).map((desire) => desire.content),
     },
     reviewNeeded,
   };

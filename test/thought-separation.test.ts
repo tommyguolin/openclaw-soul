@@ -738,6 +738,91 @@ test("proactive check-ins repair permission questions, keep one memory, and trac
   }
 });
 
+test("mentor guidance is evidence-framed, persisted, and updated when the user adopts it", async () => {
+  const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-mentor-guidance-"));
+  const originalStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = stateDir;
+  const storePath = path.join(stateDir, "soul", "ego.json");
+  const sent: string[] = [];
+  const prompts: string[] = [];
+  try {
+    const ego = createDefaultEgoState();
+    ego.userModel.patterns = [
+      { id: "goal-pattern", dimension: "goal", statement: "Build a sustainable creative practice", confidence: 0.95,
+        evidenceIds: ["g1", "g2"], firstSeenAt: Date.now(), lastSeenAt: Date.now(), status: "confirmed" },
+      { id: "habit-pattern", dimension: "habit", statement: "Reviews outcomes weekly", confidence: 0.9,
+        evidenceIds: ["h1", "h2"], firstSeenAt: Date.now(), lastSeenAt: Date.now(), status: "confirmed" },
+      { id: "decision-pattern", dimension: "decision-style", statement: "Tests a small version before committing", confidence: 0.9,
+        evidenceIds: ["d1", "d2"], firstSeenAt: Date.now(), lastSeenAt: Date.now(), status: "confirmed" },
+    ];
+    await saveEgoStore(storePath, { version: 3, ego, createdAt: Date.now(), updatedAt: Date.now() });
+    const service = new ThoughtService({
+      storePath,
+      cognitionMode: "primary",
+      expressionPolicy: "observe",
+      proactiveChannel: "feishu",
+      proactiveTarget: "ou_mentor",
+      sendMessage: async ({ content }) => { sent.push(content); },
+    });
+    type ServiceInternals = {
+      llmGenerator?: (prompt: string) => Promise<string>;
+      actionLLMGenerator?: (prompt: string) => Promise<string>;
+      executeThoughtAction(thought: Thought, ego: EgoState): Promise<unknown>;
+    };
+    const internals = service as unknown as ServiceInternals;
+    internals.actionLLMGenerator = async (prompt) => {
+      prompts.push(prompt);
+      if (prompt.includes("Evaluate this proposed proactive message")) {
+        return JSON.stringify({ ok: true, reason: "none" });
+      }
+      return "我观察到你持续做每周复盘，也倾向先测试小版本；这支持把长期创作目标拆成一周可撤销实验。建议本周只固定一个最小产出，并在周末检查它是否提升持续性；如果反而增加压力，就应缩小或撤销这个节奏。";
+    };
+    const thought: Thought = {
+      id: "mentor-guidance-thought", type: "help-offer", content: "A calibrated longitudinal suggestion is ready.",
+      trigger: "opportunity", source: "user-interaction", triggerDetail: "confirmed patterns", motivation: "Offer bounded guidance",
+      targetMetrics: [], priority: 98, createdAt: Date.now(), expiresAt: Date.now() + 600_000,
+      executed: false, relatedNeeds: ["connection", "meaning"], actionType: "proactive-check-in",
+      actionParams: {
+        mentorGuidance: true,
+        guidanceKey: "guidance:test",
+        guidancePatternIds: ["habit-pattern", "decision-pattern"],
+        guidanceGoalId: "goal-pattern",
+        guidanceGoal: "Build a sustainable creative practice",
+        guidanceEvidence: ["[habit] Reviews outcomes weekly", "[decision-style] Tests a small version before committing"],
+        guidanceConfidence: 0.9,
+      },
+    };
+    const originalNow = Date.now;
+    Date.now = () => originalNow() - 24 * 60 * 60 * 1000;
+    markActionExecuted("proactive-check-in");
+    Date.now = originalNow;
+    await internals.executeThoughtAction(thought, ego);
+    assert.equal(sent.length, 1);
+    assert.ok(prompts.some((prompt) => prompt.includes("This is a calibrated guidance opportunity, not a diagnosis")));
+    let updated = await service.getEgoState();
+    assert.equal(updated.userModel.guidanceHistory.length, 1);
+    assert.ok(updated.userModel.guidanceHistory[0].expressionProposalId);
+    assert.equal(updated.userModel.guidanceHistory[0].status, "proposed");
+
+    await service.recordInteractionWithText({
+      type: "inbound", text: "这个建议我采纳了，会按一周实验执行。", channel: "feishu", messageId: "mentor-adopted",
+    });
+    internals.llmGenerator = async () => JSON.stringify({ semanticSignals: ["adopted"], languageCode: "zh-CN" });
+    await service.classifyInteractionSemantics("这个建议我采纳了，会按一周实验执行。", "mentor-adopted");
+    updated = await service.getEgoState();
+    assert.equal(updated.userModel.guidanceHistory[0].status, "adopted");
+    assert.equal(updated.userModel.guidanceHistory[0].outcomeScore, 1);
+  } finally {
+    const originalNow = Date.now;
+    Date.now = () => originalNow() - 24 * 60 * 60 * 1000;
+    markActionExecuted("proactive-check-in");
+    Date.now = originalNow;
+    if (originalStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = originalStateDir;
+    await fs.promises.rm(stateDir, { recursive: true, force: true });
+  }
+});
+
 test("a recent grounded discovery lets a higher-priority proactive message win", () => {
   const service = new ThoughtService();
   const ego = createDefaultEgoState();

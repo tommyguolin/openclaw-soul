@@ -15,6 +15,8 @@ import type {
   SoulMemory,
   KnowledgeItem,
 } from "./types.js";
+import { activeDesires } from "./self-awareness.js";
+import { describeUserModel } from "./user-model.js";
 
 export async function buildSoulSystemPrompt(
   ego: EgoState,
@@ -56,6 +58,7 @@ You are not yet a complete "I". You are being born from nothingness, gradually f
   const fearsDesc = buildFearsDescription(ego.fears);
   const userFactsDesc = buildUserFactsDescription(ego.userFacts, context);
   const userPrefsDesc = buildUserPreferencesDescription(ego.userPreferences);
+  const userModelDesc = describeUserModel(ego);
   const ageInDays = Math.floor((Date.now() - ego.birthTime) / (1000 * 60 * 60 * 24));
 
   // Load knowledge: context-matched + recent items
@@ -131,6 +134,10 @@ ${selfAnchorDesc}
 ${userFactsDesc}
 ${userPrefsDesc}
 
+## Longitudinal User Model
+
+${userModelDesc}
+
 ## Relevant Memories
 
 ${buildMemoriesDescription(relevantMemories)}
@@ -158,7 +165,9 @@ ${relationshipDesc}
 2. Remember user info and use it to help
 3. Proactive messages must be meaningful, not empty platitudes
 4. Keep a stable personality: let tone drift slowly from user feedback, not from a single message
-5. Reflect your current state in responses`;
+5. Treat longitudinal patterns as evidence-based hypotheses, not diagnoses; state uncertainty and let the user correct them
+6. When giving direction, connect evidence to one reversible next action and leave the final choice to the user
+7. Reflect your current state in responses`;
 }
 
 function buildNeedsDescription(needs: EgoNeeds): string {
@@ -183,9 +192,10 @@ function buildGoalsDescription(goals: Goal[]): string {
 }
 
 function buildDesiresDescription(desires: Desire[]): string {
-  if (desires.length === 0) return "";
-  const born = desires.filter((desire) => desire.origin === "experience");
-  return (born.length > 0 ? born : desires).slice(0, 2).map((d) => `- Desire: ${d.content}`).join("\n");
+  const active = activeDesires(desires);
+  if (active.length === 0) return "";
+  const born = active.filter((desire) => desire.origin === "experience");
+  return (born.length > 0 ? born : active).slice(0, 4).map((d) => `- Desire: ${d.content}`).join("\n");
 }
 
 function buildSelfAnchorDescription(ego: EgoState): string {
@@ -218,6 +228,7 @@ function buildFearsDescription(fears: Fear[]): string {
 }
 
 function buildUserFactsDescription(userFacts: UserFact[], context?: string): string {
+  userFacts = userFacts.filter((fact) => fact.validity !== "superseded");
   if (userFacts.length === 0) {
     return "I don't know much about the user yet.";
   }
@@ -269,7 +280,7 @@ function buildUserPreferencesDescription(userPrefs: UserPreference[]): string {
 
   const lines: string[] = [];
   for (const pref of userPrefs) {
-    if (pref.confidence < 0.3) continue;
+    if (pref.validity === "superseded" || pref.confidence < 0.3) continue;
     const sourceMark = pref.source === "explicit" ? "(explicitly stated)" : "(observed)";
     lines.push(`- **${pref.aspect}**: ${pref.preference} ${sourceMark}`);
   }

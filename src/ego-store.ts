@@ -193,6 +193,11 @@ export function createDefaultEgoState(): EgoState {
     memories: [],
     userFacts: [],
     userPreferences: [],
+    userModel: {
+      patterns: [],
+      guidanceHistory: [],
+      lastUpdatedAt: Date.now(),
+    },
     personality: {
       openness: 0.7,
       conscientiousness: 0.6,
@@ -295,6 +300,15 @@ function mergeWithDefaultsV2(loaded: Partial<EgoState>): EgoState {
     result.selfAnchor = {
       ...createDefaultEgoState().selfAnchor,
       ...loaded.selfAnchor,
+    };
+  }
+
+  if (loaded.userModel) {
+    result.userModel = {
+      ...defaults.userModel,
+      ...loaded.userModel,
+      patterns: loaded.userModel.patterns ?? [],
+      guidanceHistory: loaded.userModel.guidanceHistory ?? [],
     };
   }
 

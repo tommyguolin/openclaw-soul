@@ -2,13 +2,17 @@ import { createHash, randomBytes } from "node:crypto";
 import { createSoulLogger } from "./logger.js";
 import { updateEgoStore, resolveEgoStorePath } from "./ego-store.js";
 import { contentTokens, jaccard } from "./thought-emergence.js";
+import { refreshUserModel } from "./user-model.js";
 import type { EgoState, SelfAnchor, SelfTheme, Desire, UserFact, UserPreference } from "./types.js";
 
 const log = createSoulLogger("self-awareness");
 
 const MAX_CONCERN_HISTORY = 12;
+const MAX_SELF_THEMES = 24;
 const MIN_DISTINCT_EVIDENCE = 2;
-const MAX_DESIRES = 6;
+const MAX_DESIRE_LIBRARY = 16;
+const MAX_ACTIVE_EXPERIENCE_DESIRES = 4;
+const ORPHAN_ARCHIVE_MS = 45 * 24 * 60 * 60 * 1000;
 const DESIRE_CRYSTALLIZE_WEIGHT = 0.62;
 const THOUGHT_ATTRIBUTION_THRESHOLD = 0.08;
 
@@ -41,13 +45,15 @@ function factTheme(fact: UserFact): SelfTheme | null {
     weight: deterministicWeight(fact.confidence, evidenceIds.length),
     lastSeenAt: fact.updatedAt || fact.firstMentionedAt,
     evidenceIds,
+    sourceKind: "fact",
+    sourceCategory: category,
   };
 }
 
 function preferenceTheme(preference: UserPreference): SelfTheme | null {
   const aspect = preference.aspect?.trim();
   const value = preference.preference?.trim();
-  if (!aspect || !value || preference.confidence < 0.6) return null;
+  if (!aspect || !value || preference.validity === "superseded" || preference.confidence < 0.6) return null;
   const direction = preference.direction === "avoid" ? "Avoid" : "Prefer";
   const alreadyDirectional = normalize(value).startsWith(`${direction.toLocaleLowerCase()} `);
   const directedValue = alreadyDirectional
@@ -61,6 +67,8 @@ function preferenceTheme(preference: UserPreference): SelfTheme | null {
     weight: deterministicWeight(preference.confidence, evidenceIds.length),
     lastSeenAt: preference.updatedAt || preference.firstMentionedAt,
     evidenceIds,
+    sourceKind: "preference",
+    sourceCategory: normalize(preference.aspect),
   };
 }
 
@@ -100,7 +108,7 @@ export function updateSelfAnchorFromMemory(ego: EgoState, now = Date.now()): voi
 
   anchor.identitySummaryWeighted = [...themes.values()]
     .sort((left, right) => right.weight - left.weight || right.lastSeenAt - left.lastSeenAt)
-    .slice(0, MAX_CONCERN_HISTORY);
+    .slice(0, MAX_SELF_THEMES);
 
   const top = anchor.identitySummaryWeighted[0];
   const nextConcern = top && top.evidenceIds.length >= MIN_DISTINCT_EVIDENCE ? top.themeId : null;
@@ -108,6 +116,8 @@ export function updateSelfAnchorFromMemory(ego: EgoState, now = Date.now()): voi
     anchor.currentConcern = nextConcern;
     anchor.concernUpdatedAt = nextConcern ? now : null;
   }
+  refreshDesireLifecycle(ego, now);
+  refreshUserModel(ego, now);
 }
 
 export function selfThemeLabel(anchor: SelfAnchor | undefined, themeId: string | null | undefined): string | null {
@@ -117,16 +127,117 @@ export function selfThemeLabel(anchor: SelfAnchor | undefined, themeId: string |
     ?? null;
 }
 
+export function activeDesires(desires: Desire[]): Desire[] {
+  return desires.filter((desire) => !desire.fulfilledAt
+    && (desire.status === undefined || desire.status === "active"));
+}
+
+/** Refresh the active working set without discarding long-term desire history. */
+export function refreshDesireLifecycle(ego: EgoState, now = Date.now()): void {
+  const themes = new Map((ego.selfAnchor?.identitySummaryWeighted ?? []).map((theme) => [theme.themeId, theme]));
+  for (const desire of ego.desires ?? []) {
+    desire.confidence ??= desire.origin === "experience" ? 0.5 : 1;
+    desire.priority ??= desire.intensity;
+    desire.lastReinforcedAt ??= desire.createdAt;
+    desire.outcomeScore ??= 0;
+    desire.contradictedBy ??= [];
+    if (desire.fulfilledAt) {
+      desire.status = "fulfilled";
+      continue;
+    }
+    if (desire.origin !== "experience" || !desire.originThemeId) {
+      desire.status ??= "active";
+      continue;
+    }
+    const theme = themes.get(desire.originThemeId);
+    if (!theme) {
+      desire.contradictedBy = [...new Set([...desire.contradictedBy, "supporting-theme-no-longer-active"])];
+      desire.status = now - (desire.lastReinforcedAt ?? desire.createdAt) >= ORPHAN_ARCHIVE_MS
+        ? "archived" : "dormant";
+      continue;
+    }
+    const priorEvidence = desire.evidenceIds?.length ?? 0;
+    if (theme.evidenceIds.length > priorEvidence) desire.lastReinforcedAt = theme.lastSeenAt;
+    desire.evidenceIds = [...theme.evidenceIds];
+    desire.confidence = theme.weight;
+    desire.priority = Math.round(theme.weight * 100 + (desire.outcomeScore ?? 0) * 10);
+    desire.contradictedBy = desire.contradictedBy.filter((item) => item !== "supporting-theme-no-longer-active");
+    desire.status = "dormant";
+  }
+
+  const rankedExperience = ego.desires
+    .filter((desire) => desire.origin === "experience" && desire.originThemeId && themes.has(desire.originThemeId))
+    .sort((left, right) => (right.priority ?? right.intensity) - (left.priority ?? left.intensity)
+      || (right.lastReinforcedAt ?? right.createdAt) - (left.lastReinforcedAt ?? left.createdAt));
+  const activeExperience: Desire[] = [];
+  const domainCounts = new Map<string, number>();
+  const domainOf = (desire: Desire): string => {
+    const theme = desire.originThemeId ? themes.get(desire.originThemeId) : undefined;
+    const category = theme?.sourceCategory ?? "other";
+    if (theme?.sourceKind === "preference"
+      && ["response_length", "communication_style", "question_style", "feedback_preference", "tone", "language"].includes(category)) {
+      return "communication";
+    }
+    return category;
+  };
+  const goalDesire = rankedExperience.find((desire) => domainOf(desire) === "goal");
+  if (goalDesire) {
+    activeExperience.push(goalDesire);
+    domainCounts.set("goal", 1);
+  }
+  for (const desire of rankedExperience) {
+    if (activeExperience.includes(desire)) continue;
+    const domain = domainOf(desire);
+    const cap = domain === "communication" ? 2 : 1;
+    if ((domainCounts.get(domain) ?? 0) >= cap) continue;
+    activeExperience.push(desire);
+    domainCounts.set(domain, (domainCounts.get(domain) ?? 0) + 1);
+    if (activeExperience.length >= MAX_ACTIVE_EXPERIENCE_DESIRES) break;
+  }
+  if (activeExperience.length < MAX_ACTIVE_EXPERIENCE_DESIRES) {
+    for (const desire of rankedExperience) {
+      if (activeExperience.includes(desire)) continue;
+      activeExperience.push(desire);
+      if (activeExperience.length >= MAX_ACTIVE_EXPERIENCE_DESIRES) break;
+    }
+  }
+  for (const desire of activeExperience) desire.status = "active";
+}
+
 /** Create at most one desire per stable theme, with explicit provenance. */
 export function growDesireFromExperience(ego: EgoState, now = Date.now()): Desire[] {
   const anchor = ego.selfAnchor;
   const generated: Desire[] = [];
-  if (!anchor || ego.desires.length >= MAX_DESIRES) return generated;
+  if (!anchor) return generated;
 
   const existingOrigins = new Set(ego.desires.map((desire) => desire.originThemeId).filter(Boolean));
   for (const theme of anchor.identitySummaryWeighted) {
+    const durableFactCategories = new Set([
+      "interest", "habit", "personality", "work_style", "decision_style",
+      "value", "goal", "constraint", "wellbeing", "health",
+    ]);
+    if (theme.sourceKind === "fact" && !durableFactCategories.has(theme.sourceCategory ?? "")) continue;
     if (theme.weight < DESIRE_CRYSTALLIZE_WEIGHT || theme.evidenceIds.length < MIN_DISTINCT_EVIDENCE) continue;
     if (existingOrigins.has(theme.themeId)) continue;
+    if (ego.desires.length >= MAX_DESIRE_LIBRARY) {
+      const archived = ego.desires
+        .filter((desire) => desire.origin !== "default" && desire.status === "archived")
+        .sort((left, right) => (left.lastReinforcedAt ?? left.createdAt) - (right.lastReinforcedAt ?? right.createdAt))[0];
+      const privilegedCategory = ["goal", "value", "constraint", "wellbeing", "health"].includes(theme.sourceCategory ?? "");
+      const alreadyHasPrivilegedCategory = ego.desires.some((desire) => {
+        const origin = desire.originThemeId
+          ? anchor.identitySummaryWeighted.find((item) => item.themeId === desire.originThemeId) : undefined;
+        return origin?.sourceCategory === theme.sourceCategory;
+      });
+      const replaceable = privilegedCategory && !alreadyHasPrivilegedCategory
+        ? ego.desires
+          .filter((desire) => desire.origin === "experience" && desire.status === "dormant")
+          .sort((left, right) => (left.priority ?? left.intensity) - (right.priority ?? right.intensity))[0]
+        : undefined;
+      const evicted = archived ?? replaceable;
+      if (!evicted) continue;
+      ego.desires = ego.desires.filter((desire) => desire.id !== evicted.id);
+    }
     const desire: Desire = {
       id: randomBytes(4).toString("hex"),
       category: "aspiration",
@@ -137,14 +248,20 @@ export function growDesireFromExperience(ego: EgoState, now = Date.now()): Desir
       origin: "experience",
       originThemeId: theme.themeId,
       evidenceIds: [...theme.evidenceIds],
+      status: "dormant",
+      confidence: theme.weight,
+      priority: Math.round(theme.weight * 100),
+      lastReinforcedAt: theme.lastSeenAt,
+      outcomeScore: 0,
+      contradictedBy: [],
     };
     ego.desires.push(desire);
     existingOrigins.add(theme.themeId);
     generated.push(desire);
     anchor.desiresBornFromExperience = (anchor.desiresBornFromExperience ?? 0) + 1;
     log.info(`Desire crystallized from distinct evidence: ${desire.content} (evidence=${theme.evidenceIds.length})`);
-    if (ego.desires.length >= MAX_DESIRES) break;
   }
+  refreshDesireLifecycle(ego, now);
   return generated;
 }
 

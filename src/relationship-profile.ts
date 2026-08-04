@@ -39,7 +39,8 @@ function factTheme(fact: UserFact): string | null {
 
 function communicationStyle(ego: EgoState): string {
   const stylePrefs = (ego.userPreferences ?? [])
-    .filter((p) => ["communication_style", "tone", "language", "response_style"].includes(p.aspect) && p.confidence >= 0.4)
+    .filter((p) => p.validity !== "superseded"
+      && ["communication_style", "tone", "language", "response_style"].includes(p.aspect) && p.confidence >= 0.4)
     .sort((a, b) => b.confidence - a.confidence)
     .map((p) => p.preference);
 
@@ -117,14 +118,14 @@ function inferPersonalitySignal(message = ""): {
 
 function preferenceDerivedAvoids(ego: EgoState): string[] {
   return (ego.userPreferences ?? [])
-    .filter((p) => p.confidence >= 0.45 && (p.direction === "avoid"
+    .filter((p) => p.validity !== "superseded" && p.confidence >= 0.45 && (p.direction === "avoid"
       || (!p.direction && /不要|别|不用|少|停止|avoid|stop|less|deprioriti[sz]e/i.test(p.preference))))
     .map((p) => p.preference.slice(0, 80));
 }
 
 function preferenceDerivedHabits(ego: EgoState): string[] {
   return (ego.userPreferences ?? [])
-    .filter((p) => p.confidence >= 0.45 && /style|tone|communication|语言|语气|风格|简洁|直接|深入/i.test(`${p.aspect} ${p.preference}`))
+    .filter((p) => p.validity !== "superseded" && p.confidence >= 0.45 && /style|tone|communication|语言|语气|风格|简洁|直接|深入/i.test(`${p.aspect} ${p.preference}`))
     .map((p) => p.preference.slice(0, 80));
 }
 
@@ -216,7 +217,7 @@ export function updateRelationshipProfile(
     .filter((theme): theme is string => Boolean(theme));
 
   const preferenceThemes = (ego.userPreferences ?? [])
-    .filter((p) => p.aspect === "topic_preference" && p.confidence >= 0.45)
+    .filter((p) => p.validity !== "superseded" && p.aspect === "topic_preference" && p.confidence >= 0.45)
     .map((p) => p.preference.slice(0, 80));
 
   const recentThemes = unique([

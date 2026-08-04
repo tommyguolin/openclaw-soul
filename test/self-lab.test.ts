@@ -87,10 +87,23 @@ test("custom scenarios support removals and rejected thoughts", async () => {
 
 test("built-in scenario catalog returns detached copies", () => {
   const names = listBuiltinSelfLabScenarios().map((scenario) => scenario.name);
-  assert.deepEqual(names, ["normal-growth", "preference-reversal", "noise-drift"]);
+  assert.deepEqual(names, ["normal-growth", "preference-reversal", "noise-drift", "mentor-readiness"]);
   const first = builtIn("normal-growth");
   first.events.length = 0;
   assert.ok(builtIn("normal-growth").events.length > 0);
+});
+
+test("one-year mentor scenario produces confirmed longitudinal patterns and a guidance opportunity", async () => {
+  const result = await runSelfLab({
+    scenario: builtIn("mentor-readiness"),
+    initialEgo: createDefaultEgoState(),
+    stepHours: 24 * 7,
+    startTime: 1_800_000_000_000,
+  });
+  assert.ok(result.metrics.confirmedUserPatterns >= 4);
+  assert.equal(result.metrics.mentorGuidanceReady, true);
+  assert.match(result.metrics.mentorGuidanceGoal ?? "", /long-term AI companion/);
+  assert.equal(result.metrics.activeExperienceDesires, 4);
 });
 
 test("simulation always evaluates the exact final day when step size does not divide duration", async () => {

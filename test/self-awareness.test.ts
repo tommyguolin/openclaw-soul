@@ -125,9 +125,9 @@ test("a single unconfirmed observation cannot crystallize a concern or desire", 
   assert.equal(ego.selfAnchor.reflectionCount, 0);
 });
 
-test("MAX_DESIRES remains a hard cap", () => {
+test("desire library remains bounded at sixteen entries", () => {
   const ego = makeEgo();
-  for (let index = 0; index < 10; index++) {
+  for (let index = 0; index < 20; index++) {
     ego.desires.push({
       id: `d${index}`, category: "aspiration", content: `placeholder ${index}`,
       intensity: 10, satisfies: ["growth"], createdAt: Date.now(),

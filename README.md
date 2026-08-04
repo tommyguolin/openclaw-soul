@@ -425,7 +425,8 @@ npm run self-lab -- \
   --output ./self-lab-normal-growth.json
 ```
 
-The other built-ins are `preference-reversal` and `noise-drift`. Omit `--clean`
+The other built-ins are `preference-reversal`, `noise-drift`, and the 365-day
+`mentor-readiness` scenario. Omit `--clean`
 to read the default live Ego and simulate against a private clone, or select a
 snapshot explicitly with `--store /path/to/ego.json`. In either case the source
 file remains unchanged.
@@ -451,6 +452,17 @@ Custom scenarios also accept `remove-fact`, `remove-preference`, and thought
 events with `"accepted": false`. Use `--step-hours` to stress repeated polling.
 The laboratory evaluates persistent behavioral structure; it cannot establish
 subjective consciousness.
+
+Soul keeps up to 16 desires as a long-term library while only the four strongest
+experience-born desires remain active. Unsupported desires become dormant and
+are archived after 45 days instead of being deleted. Separately, the
+longitudinal user model tracks evidence-backed personality, habit, work-style,
+decision-style, value, goal, constraint, wellbeing, and communication patterns.
+Only confirmed user goals plus at least two other independently confirmed
+patterns may produce mentor guidance. Delivered guidance is linked to expression
+feedback so adopted, useful, corrected, badly timed, and rejected advice changes
+future cooldown and eligibility. These patterns remain hypotheses the user can
+correct; they are not diagnoses or authority over the user's choices.
 
 ## Development
 

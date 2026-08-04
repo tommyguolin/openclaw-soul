@@ -27,6 +27,7 @@ import { isLLMErrorContent as isLLMErrorOutput } from "./llm-errors.js";
 import { describePersonalityProfile, describeRelationshipProfile } from "./relationship-profile.js";
 import { buildUserLanguageInstruction } from "./language-context.js";
 import { selfThemeLabel } from "./self-awareness.js";
+import { describeUserModel } from "./user-model.js";
 
 const log = createSoulLogger("action-executor");
 
@@ -2356,6 +2357,14 @@ async function executeProactiveCheckIn(
     .slice(0, 3)
     .map((theme) => theme.label)
     .join("; ");
+  const mentorGuidance = thought.actionParams?.mentorGuidance === true;
+  const guidanceGoal = typeof thought.actionParams?.guidanceGoal === "string" ? thought.actionParams.guidanceGoal : "";
+  const guidanceEvidence = Array.isArray(thought.actionParams?.guidanceEvidence)
+    ? thought.actionParams.guidanceEvidence.filter((item): item is string => typeof item === "string").slice(0, 4)
+    : [];
+  const guidanceConfidence = typeof thought.actionParams?.guidanceConfidence === "number"
+    ? thought.actionParams.guidanceConfidence : 0;
+  const longitudinalUserModel = mentorGuidance ? describeUserModel(ego) : "";
 
   if (!llmGenerator) {
     return {
@@ -2374,6 +2383,13 @@ ${dailyHelp ? `**Today's proactive help sequence**: ${dailyHelpSequence} (an opp
 **Relationship**: ${relationshipProfile}
 **Personality**: ${personalityProfile}
 ${selfConcernLabel ? `**Current evidence-based concern**: ${selfConcernLabel}${selfThemes ? ` — alongside ${selfThemes}` : ""}. This is a persistent self-model derived from known facts and preferences, not proof of subjective experience. It may guide a proactive message only when it adds concrete user value. Never mention raw internal identifiers.` : ""}
+${mentorGuidance ? `**Longitudinal guidance target**: ${guidanceGoal}
+**Confirmed supporting observations**: ${guidanceEvidence.join("; ")}
+**Minimum evidence confidence**: ${guidanceConfidence.toFixed(2)}
+**Longitudinal user model**:
+${longitudinalUserModel}
+
+This is a calibrated guidance opportunity, not a diagnosis. Explain which observations support the inference, distinguish facts from interpretation, name one consequential tradeoff, recommend one reversible next action, and state what evidence would make you revise the recommendation. Do not claim authority over the user's life or imply that the user must follow it.` : ""}
 
 ${langInstruction}
 
@@ -2388,6 +2404,7 @@ Write a proactive message that is useful on receipt. Requirements:
 8. When the focus is a goal, decision, or ongoing project, act like a thoughtful mentor: state the consequential tradeoff, recommend one direction, give the reason, and name one concrete next action or decision checkpoint
 9. Distinguish observed facts from inference. Name the evidence that would change the recommendation
 10. If there is no decision-changing information beyond previous outreach, output NO_MESSAGE instead of filling a schedule
+11. For longitudinal guidance, never reduce a person to a personality label; use patterns only as tentative evidence and preserve the user's agency
 
 Output the message directly, no explanation.`;
 
