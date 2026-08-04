@@ -416,7 +416,13 @@ function isProviderPressureErrorText(value: unknown): boolean {
  * incidents. Content-quality failures are intentionally excluded so repeated
  * no-value/menu/meta-work candidates remain visible to maintenance analysis. */
 function isPacingSkipResult(text: string): boolean {
-  return /^(?:cooldown|skipped-(?:rate-limit|similar-recent|duplicate(?:-message|-search)?|provider-pressure|local-project-evidence-query|no-(?:llm|conversations|search-evidence|interests|learning))|no-(?:llm|conversations|search-evidence|interests|learning))$/i.test(text);
+  // Pacing, deduplication, and defensive "skip to avoid wasting API calls"
+  // outcomes (meaningless/ego-state query guards, missing preconditions) are
+  // normal operation, not quality incidents. Content-quality failures
+  // (skipped-quality-gate, skipped-no-value, skipped-meta-work-promise, ...)
+  // stay visible to maintenance analysis and are intentionally NOT matched
+  // here so repeated no-value/menu/meta-work candidates remain reportable.
+  return /^(?:cooldown|skipped-(?:rate-limit|similar-recent|duplicate(?:-message|-search)?|provider-pressure|local-project-evidence-query|meaningless-query|ego-state|no-(?:llm|conversations|search-evidence|interests|learning))|no-(?:llm|conversations|search-evidence|interests|learning))$/i.test(text);
 }
 
 function isNoProgressResult(value: unknown): boolean {

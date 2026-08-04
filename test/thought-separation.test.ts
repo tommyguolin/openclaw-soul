@@ -1291,6 +1291,10 @@ test("quality skips remain visible while pacing and missing-evidence skips stay 
   assert.equal(__testOnlyClassifySkipOutcome("skipped-similar-recent"), "no-response");
   assert.equal(__testOnlyClassifySkipOutcome("skipped-no-search-evidence"), "no-response");
   assert.equal(__testOnlyClassifySkipOutcome("skipped-provider-pressure"), "no-response");
+  // defensive skip guards (waste-prevention) are also normal operation
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-meaningless-query"), "no-response");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-ego-state"), "no-response");
+  assert.equal(__testOnlyClassifySkipOutcome("skipped-no-learning"), "no-response");
 
   assert.equal(__testOnlyClassifySkipOutcome("skipped-quality-gate"), "irrelevant");
   assert.equal(__testOnlyClassifySkipOutcome("skipped-no-value"), "irrelevant");
