@@ -400,6 +400,58 @@ blind-review measures rather than pretending a heuristic can judge them.
 
 The Activation Observer also exposes `runCognitionLab()` from `src/cognition/lab.ts`. It reuses the exact production `CognitionRunner`, writes only lab-local activation state/journal files, and reports pre-generation silence, active-set/workspace size, trace diversity, and resolved suppression without modifying the Ego snapshot.
 
+## Self Laboratory
+
+Self Laboratory compresses weeks of self-model evolution into seconds. It
+reuses the production self-awareness functions against a cloned Ego, never
+writes the source Ego store, sends messages, or executes actions. The report
+contains a snapshot for every virtual step plus final themes, concern, desires,
+thought attribution, polling drift, duplicate origins, and desires whose source
+theme has disappeared.
+
+List the built-in scenarios:
+
+```bash
+npm run self-lab -- --list
+```
+
+Run 30 clean virtual days with the normal-growth scenario:
+
+```bash
+npm run self-lab -- \
+  --scenario normal-growth \
+  --clean \
+  --simulated-days 30 \
+  --output ./self-lab-normal-growth.json
+```
+
+The other built-ins are `preference-reversal` and `noise-drift`. Omit `--clean`
+to read the default live Ego and simulate against a private clone, or select a
+snapshot explicitly with `--store /path/to/ego.json`. In either case the source
+file remains unchanged.
+
+A custom scenario is a JSON file with ordered virtual events:
+
+```json
+{
+  "name": "consciousness-user",
+  "description": "A long-running interest becomes a grounded concern.",
+  "simulatedDays": 30,
+  "events": [
+    { "atDay": 0, "type": "fact", "id": "consciousness", "category": "interest", "content": "Machine consciousness", "confidence": 0.95, "timesConfirmed": 1 },
+    { "atDay": 1, "type": "fact", "id": "consciousness", "category": "interest", "content": "Machine consciousness", "confidence": 0.95, "timesConfirmed": 2 },
+    { "atDay": 3, "type": "thought", "content": "Machine consciousness needs a falsifiable behavioral model." }
+  ]
+}
+```
+
+Run it with `--scenario-file ./consciousness-user.json`. Fact and preference
+events upsert by ID, so later events can confirm or revise earlier evidence.
+Custom scenarios also accept `remove-fact`, `remove-preference`, and thought
+events with `"accepted": false`. Use `--step-hours` to stress repeated polling.
+The laboratory evaluates persistent behavioral structure; it cannot establish
+subjective consciousness.
+
 ## Development
 
 ```bash

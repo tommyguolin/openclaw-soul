@@ -49,7 +49,11 @@ function preferenceTheme(preference: UserPreference): SelfTheme | null {
   const value = preference.preference?.trim();
   if (!aspect || !value || preference.confidence < 0.6) return null;
   const direction = preference.direction === "avoid" ? "Avoid" : "Prefer";
-  const label = `${direction} ${value} for ${aspect.replace(/_/g, " ")}`;
+  const alreadyDirectional = normalize(value).startsWith(`${direction.toLocaleLowerCase()} `);
+  const directedValue = alreadyDirectional
+    ? `${direction}${value.slice(direction.length)}`
+    : `${direction} ${value}`;
+  const label = `${directedValue} for ${aspect.replace(/_/g, " ")}`;
   const evidenceIds = observationEvidenceIds(`preference:${preference.id}`, preference.timesObserved);
   return {
     themeId: stableThemeId("preference", `${aspect}:${preference.direction ?? "prefer"}:${value}`),
@@ -157,6 +161,9 @@ export function ownThought(
   let best: SelfTheme | undefined;
   let bestSimilarity = 0;
   for (const theme of anchor.identitySummaryWeighted) {
+    // Provisional one-off observations may be visible for inspection, but they
+    // are not grounded enough to become something the persistent self owns.
+    if (theme.evidenceIds.length < MIN_DISTINCT_EVIDENCE) continue;
     const similarity = jaccard(thoughtTokens, contentTokens(theme.label));
     if (similarity > bestSimilarity) {
       bestSimilarity = similarity;

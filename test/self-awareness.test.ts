@@ -61,6 +61,19 @@ test("self model uses stable IDs, readable labels, and distinct evidence", () =>
   assert.ok(selfThemeLabel(ego.selfAnchor, ego.selfAnchor.currentConcern));
 });
 
+test("preference labels do not repeat a direction already present in the value", () => {
+  const ego = createDefaultEgoState();
+  ego.userPreferences = [preference({
+    id: "avoid-questions",
+    aspect: "question_style",
+    preference: "avoid unnecessary questions",
+    direction: "avoid",
+    timesObserved: 3,
+  })];
+  updateSelfAnchorFromMemory(ego);
+  assert.equal(ego.selfAnchor.identitySummaryWeighted[0]?.label, "Avoid unnecessary questions for question style");
+});
+
 test("repeated polling is idempotent and does not count as reflection", () => {
   const ego = makeEgo();
   updateSelfAnchorFromMemory(ego, 1000);
@@ -105,6 +118,11 @@ test("a single unconfirmed observation cannot crystallize a concern or desire", 
   updateSelfAnchorFromMemory(ego);
   assert.equal(ego.selfAnchor.currentConcern, null);
   assert.deepEqual(growDesireFromExperience(ego), []);
+  assert.deepEqual(ownThought(ego, "Consciousness and Buddhist philosophy deserve more attention."), {
+    concern: null,
+    matched: false,
+  });
+  assert.equal(ego.selfAnchor.reflectionCount, 0);
 });
 
 test("MAX_DESIRES remains a hard cap", () => {
