@@ -1265,16 +1265,16 @@ test("fallback preserves substantive completed-but-not-final reports as partial"
     const truncatedFinal = `Status: completed
 
 ## Outcome
-修复了子代理报告兜底的竞态，并确认了根因。
+Fixed the subagent report fallback race and confirmed the root cause.
 
 ## Changes
-- src/autonomous-actions.ts：调整了兜底判断。`;
+- src/autonomous-actions.ts: corrected the fallback decision.`;
     await fs.promises.writeFile(resultFilePath, truncatedFinal, "utf8");
 
     const task = {
       id: "completed-not-final-task",
-      title: "完成态但未完成终稿测试",
-      description: "已验证的实质工作不应被通用合成稿覆盖",
+      title: "Completed but unfinished final report test",
+      description: "Verified substantive work must survive generic fallback synthesis",
       status: "in-progress",
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1293,7 +1293,7 @@ test("fallback preserves substantive completed-but-not-final reports as partial"
     } as any, true, { successWaitMs: 0, successPollMs: 10 });
 
     assert.match(report, /^Status: partial/m);
-    assert.match(report, /修复了子代理报告兜底的竞态/);
+    assert.match(report, /Fixed the subagent report fallback race/);
     assert.doesNotMatch(report, /did not produce a complete final report/);
     assert.doesNotMatch(report, /Subagent finished but/);
   } finally {
@@ -1319,8 +1319,8 @@ Pending.`, "utf8");
 
     const task = {
       id: "completed-skeleton-task",
-      title: "占位稿测试",
-      description: "真正的骨架占位稿应被降级为常规 partial 而不是被直接保留",
+      title: "Skeleton placeholder test",
+      description: "A genuine skeleton placeholder must follow the normal partial-report path",
       status: "in-progress",
       createdAt: Date.now(),
       updatedAt: Date.now(),

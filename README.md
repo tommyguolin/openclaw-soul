@@ -464,6 +464,15 @@ feedback so adopted, useful, corrected, badly timed, and rejected advice changes
 future cooldown and eligibility. These patterns remain hypotheses the user can
 correct; they are not diagnoses or authority over the user's choices.
 
+## Internationalization
+
+Repository documentation, test names, source comments, logs, identifiers, and
+default user-facing copy are written in English. Native-language text is kept
+only where it is part of an explicit multilingual parser, language-specific
+resource, or regression fixture. Soul should follow the user's detected language
+at runtime instead of assuming English or Chinese. The test suite enforces the
+English-only rule for `README.md` and public Markdown files under `docs/`.
+
 ## Development
 
 ```bash
