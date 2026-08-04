@@ -702,6 +702,55 @@ test("session extraction stops at the next user turn instead of capturing a late
   }
 });
 
+test("session recovery preserves tool-result evidence when there is no substantive assistant narration", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-session-tool-only-"));
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = directory;
+  process.env.HOME = directory;
+
+  try {
+    const { __testOnlyExtractResultFromSessions } = await import(`../src/autonomous-actions.js?session-tool-only=${Date.now()}`);
+    const sessionsDir = path.join(directory, ".openclaw", "agents", "main", "sessions");
+    await fs.promises.mkdir(sessionsDir, { recursive: true });
+    const resultFilePath = path.join(directory, "tool-only-result.md");
+    // The subagent wrote its substantive findings through a tool result that
+    // echoes the task's durable identity, but produced almost no assistant
+    // narration. This must be preserved as useful partial evidence rather than
+    // being collapsed into a bare generic failure summary.
+    const sessionLog = [
+      { type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: tool-only-task\n${resultFilePath}` } },
+      { type: "tool.result", tool: "write", data: { output: `Wrote final report for ${resultFilePath}: fixed the stale-timeout race in resolveSubagentFinalReport and ran npm test — 30/30 passed.` } },
+      { type: "message", message: { role: "assistant", content: "Done." } },
+    ].map((entry) => JSON.stringify(entry)).join("\n");
+    await fs.promises.writeFile(path.join(sessionsDir, "tool-only.jsonl"), sessionLog, "utf8");
+
+    const task = {
+      id: "tool-only-task",
+      title: "Tool-only evidence test",
+      description: "Preserve tool-result evidence without assistant narration",
+      status: "in-progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+    const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
+    assert.equal(recovered?.status, "failed");
+    assert.match(recovered?.result ?? "", /stale-timeout race/);
+    assert.match(recovered?.result ?? "", /Best analysis excerpt/);
+    assert.doesNotMatch(recovered?.result ?? "", /No files were changed|No confirmed final change set captured by Soul/);
+  } finally {
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("successful subagent runs with only skeleton output are downgraded to partial reports", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-skeleton-output-"));
   try {
@@ -1200,6 +1249,101 @@ test("Chinese task reports are passed to the model for a localized user-facing m
   } finally {
     if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
     else process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("fallback preserves substantive completed-but-not-final reports as partial", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-completed-not-final-"));
+  try {
+    const { __testOnlyResolveSubagentFinalReport } = await import(`../src/autonomous-actions.js?completed-not-final=${Date.now()}`);
+    const resultFilePath = path.join(directory, "result.md");
+    // A subagent that hit its work budget mid-write: claims completed but only
+    // carries two substantive sections, so it fails isFinalTaskReport's
+    // 3-section check. The real work must be preserved, not replaced by a
+    // generic synthetic report.
+    const truncatedFinal = `Status: completed
+
+## Outcome
+修复了子代理报告兜底的竞态，并确认了根因。
+
+## Changes
+- src/autonomous-actions.ts：调整了兜底判断。`;
+    await fs.promises.writeFile(resultFilePath, truncatedFinal, "utf8");
+
+    const task = {
+      id: "completed-not-final-task",
+      title: "完成态但未完成终稿测试",
+      description: "已验证的实质工作不应被通用合成稿覆盖",
+      status: "in-progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      sourceThoughtId: "report-test",
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const report = await __testOnlyResolveSubagentFinalReport(task, resultFilePath, {
+      runId: "run-completed-not-final",
+      success: true,
+      output: "",
+      error: "",
+    } as any, true, { successWaitMs: 0, successPollMs: 10 });
+
+    assert.match(report, /^Status: partial/m);
+    assert.match(report, /修复了子代理报告兜底的竞态/);
+    assert.doesNotMatch(report, /did not produce a complete final report/);
+    assert.doesNotMatch(report, /Subagent finished but/);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("completed-but-not-final path still drops genuine skeleton placeholders", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-completed-skeleton-"));
+  try {
+    const { __testOnlyResolveSubagentFinalReport } = await import(`../src/autonomous-actions.js?completed-skeleton=${Date.now()}`);
+    const resultFilePath = path.join(directory, "result.md");
+    await fs.promises.writeFile(resultFilePath, `Status: completed
+
+## Outcome
+Autonomous work has started.
+
+## Changes
+Pending.
+
+## Verification
+Pending.`, "utf8");
+
+    const task = {
+      id: "completed-skeleton-task",
+      title: "占位稿测试",
+      description: "真正的骨架占位稿应被降级为常规 partial 而不是被直接保留",
+      status: "in-progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      sourceThoughtId: "report-test",
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const report = await __testOnlyResolveSubagentFinalReport(task, resultFilePath, {
+      runId: "run-completed-skeleton",
+      success: true,
+      output: "",
+      error: "",
+    } as any, true, { successWaitMs: 0, successPollMs: 10 });
+
+    // A genuine startup placeholder with no other captured output must not be
+    // mistaken for real work: it is honestly reported as failed (never crashes
+    // down into the completed-but-not-final preserve path).
+    assert.match(report, /^Status: failed/m);
+    assert.match(report, /no recoverable output|Subagent failed/);
+  } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
 });

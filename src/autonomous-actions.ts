@@ -552,7 +552,25 @@ async function resolveSubagentFinalReport(
     if ((rawStatus === "partial" || rawStatus === "blocked") && rawContent.length > 50) {
       return rawContent;
     }
-  } catch { /* result file not available */ }
+    // A subagent that hit its work budget mid-write can produce a file that
+    // claims `Status: completed` but only carries 1-2 substantive sections
+    // (the third never got written), so it fails isFinalTaskReport. That real
+    // work must not be silently replaced by a generic synthetic report. Downgrade
+    // the status to partial to preserve the substantive body while being honest
+    // that it is not a complete final report. Guard against genuine skeleton/
+    // placeholder files that only contain the startup template.
+    if (rawStatus === "completed"
+      && !isFinalTaskReport(rawContent)
+      && rawContent.length > 80
+      && !isPlaceholderTaskReport(rawContent)
+      && !hasUnresolvedTemplatePlaceholders(rawContent)) {
+      const preserved = rawContent.replace(/^Status:\s*completed\b/im, "Status: partial");
+      if (preserved !== rawContent) {
+        return preserved;
+      }
+    }
+  } catch { /* result file not available */
+  }
 
   // If no complete report arrived, preserve the best real terminal report
   // before synthesizing a fallback. Prefer partial/blocked evidence over a
@@ -3285,23 +3303,33 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
         ].filter(Boolean).join("\n");
         return { status: "failed", result: buildFailureTaskReport(task, detail) };
       }
-      if (lastAssistantText) {
+      // The detailed-evidence base is the longest substantive text from the
+      // assistant, extended with any tool-result block that carried this task's
+      // durable identity. A subagent that wrote its findings via a tool call
+      // (e.g. a write whose output echoes the report, or a command echoing the
+      // result) can leave no meaningful assistant narration, so the real work
+      // would otherwise be silently collapsed into a generic failure summary.
+      const bestText = allAssistantTexts.length > 0
+        ? allAssistantTexts.sort((a, b) => b.length - a.length)[0]
+        : lastAssistantText;
+      // Fall back to the best non-assistant candidate (tool-result blocks that
+      // carried the task marker) when no substantive assistant text exists at
+      // all. This keeps genuine partial work visible instead of dropping it.
+      const bestSourceText = (bestText || reportCandidates.length > 0)
+        ? (bestText || reportCandidates.sort((a, b) => b.length - a.length)[0])
+        : "";
+      if (bestSourceText) {
         // Try to find the most informative assistant text by scanning all
         // assistant messages. The last message is often a brief transition
         // ("Let me look at where X occurs") while earlier messages contain
         // the actual analysis. Use the longest substantive message for
         // both the hasUsefulPartial check and the detail output.
-        // Sort by length descending, pick the longest substantive message
-        // or fall back to the lastAssistantText
-        const bestText = allAssistantTexts.length > 0
-          ? allAssistantTexts.sort((a, b) => b.length - a.length)[0]
-          : lastAssistantText;
         const detail = `Agent session ${name.name} stopped before producing a final result file${task.resultFilePath ? ` (${task.resultFilePath})` : ""}.${
-          bestText !== lastAssistantText
-            ? ` Best analysis excerpt (${bestText.length} chars): ${bestText.slice(0, 1600)}`
+          bestSourceText !== lastAssistantText
+            ? ` Best analysis excerpt (${bestSourceText.length} chars): ${bestSourceText.slice(0, 1600)}`
             : ` Last partial output: ${lastAssistantText.slice(0, 1200)}`
         }`;
-        const hasUsefulPartial = /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(bestText);
+        const hasUsefulPartial = /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(bestSourceText);
         return {
           status: "failed",
           result: hasUsefulPartial ? buildPartialTaskReport(task, detail) : buildFailureTaskReport(task, detail),
