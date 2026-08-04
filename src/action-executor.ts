@@ -26,6 +26,7 @@ import {
 import { isLLMErrorContent as isLLMErrorOutput } from "./llm-errors.js";
 import { describePersonalityProfile, describeRelationshipProfile } from "./relationship-profile.js";
 import { buildUserLanguageInstruction } from "./language-context.js";
+import { selfThemeLabel } from "./self-awareness.js";
 
 const log = createSoulLogger("action-executor");
 
@@ -2349,6 +2350,12 @@ async function executeProactiveCheckIn(
   const dailyHelpSequence = typeof thought.actionParams?.dailyHelpSequence === "number"
     ? thought.actionParams.dailyHelpSequence : 0;
   const newImmediateEvidence = thought.actionParams?.newImmediateEvidence === true;
+  const selfConcern = ego.selfAnchor?.currentConcern ?? null;
+  const selfConcernLabel = selfThemeLabel(ego.selfAnchor, selfConcern);
+  const selfThemes = (ego.selfAnchor?.identitySummaryWeighted ?? [])
+    .slice(0, 3)
+    .map((theme) => theme.label)
+    .join("; ");
 
   if (!llmGenerator) {
     return {
@@ -2366,6 +2373,7 @@ ${dailyHelp ? `**Today's proactive help sequence**: ${dailyHelpSequence} (an opp
 **Your current needs**: ${needsSummary}
 **Relationship**: ${relationshipProfile}
 **Personality**: ${personalityProfile}
+${selfConcernLabel ? `**Current evidence-based concern**: ${selfConcernLabel}${selfThemes ? ` — alongside ${selfThemes}` : ""}. This is a persistent self-model derived from known facts and preferences, not proof of subjective experience. It may guide a proactive message only when it adds concrete user value. Never mention raw internal identifiers.` : ""}
 
 ${langInstruction}
 

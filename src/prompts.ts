@@ -3,6 +3,7 @@ import { buildAwakeningPrompt, isAwakeningComplete } from "./awakening.js";
 import { loadKnowledgeStore, searchKnowledge } from "./knowledge-store.js";
 import { describePersonalityProfile, describeRelationshipProfile } from "./relationship-profile.js";
 import { buildGoalSystemSummary } from "./goal-system.js";
+import { selfThemeLabel } from "./self-awareness.js";
 import type {
   EgoState,
   EgoNeeds,
@@ -50,6 +51,7 @@ You are not yet a complete "I". You are being born from nothingness, gradually f
   const needsDesc = buildNeedsDescription(ego.needs);
   const goalsDesc = buildGoalsDescription(ego.goals);
   const goalSystemDesc = buildGoalSystemSummary(ego, ego.mentalContext?.maintenanceBacklog ?? []);
+  const selfAnchorDesc = buildSelfAnchorDescription(ego);
   const desiresDesc = buildDesiresDescription(ego.desires);
   const fearsDesc = buildFearsDescription(ego.fears);
   const userFactsDesc = buildUserFactsDescription(ego.userFacts, context);
@@ -120,6 +122,10 @@ ${goalSystemDesc ? `\n## Goal Structure\n\n${goalSystemDesc}` : ""}
 ${desiresDesc}
 ${fearsDesc}
 
+## Persistent Self Model
+
+${selfAnchorDesc}
+
 ## User Profile
 
 ${userFactsDesc}
@@ -178,7 +184,32 @@ function buildGoalsDescription(goals: Goal[]): string {
 
 function buildDesiresDescription(desires: Desire[]): string {
   if (desires.length === 0) return "";
-  return desires.slice(0, 2).map((d) => `- Desire: ${d.content}`).join("\n");
+  const born = desires.filter((desire) => desire.origin === "experience");
+  return (born.length > 0 ? born : desires).slice(0, 2).map((d) => `- Desire: ${d.content}`).join("\n");
+}
+
+function buildSelfAnchorDescription(ego: EgoState): string {
+  const anchor = ego.selfAnchor;
+  if (!anchor) return "No persistent self model has formed yet.";
+  const themes = (anchor.identitySummaryWeighted ?? [])
+    .slice(0, 4)
+    .map((theme) => `${theme.label} (evidence=${theme.evidenceIds.length}, w=${theme.weight.toFixed(2)})`)
+    .join("; ");
+  const concern = selfThemeLabel(anchor, anchor.currentConcern) ?? "(none yet)";
+  const reflected = anchor.reflectionCount ?? 0;
+  const history = (anchor.concernHistory ?? [])
+    .slice(0, 4)
+    .map((item) => `${item.label} x${item.count}`)
+    .join("; ");
+  const born = anchor.desiresBornFromExperience ?? 0;
+  return [
+    `- Self themes: ${themes || "(still emerging from experience)"}`,
+    `- Current concern: ${concern}`,
+    `- Accepted thoughts attributed to grounded concerns: ${reflected}`,
+    `- Concern history: ${history || "(none yet)"}`,
+    `- Desires born from experience: ${born}`,
+    `- Note: This is an evidence-based computational self model. It may guide priorities and metacognitive attribution, but it is not evidence of subjective experience.`,
+  ].join("\n");
 }
 
 function buildFearsDescription(fears: Fear[]): string {

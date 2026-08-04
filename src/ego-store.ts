@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_EGO_STORE_PATH, SOUL_DIR, resolveDefaultEgoStorePath } from "./paths.js";
 import { createSoulLogger } from "./logger.js";
+import { migrateSelfModelSlugLeaks } from "./self-awareness-migration.js";
 import type {
   EgoState,
   Obsession,
@@ -166,6 +167,7 @@ export function createDefaultEgoState(): EgoState {
         intensity: 60,
         satisfies: ["connection", "meaning"],
         createdAt: Date.now(),
+        origin: "default",
       },
       {
         id: randomBytes(4).toString("hex"),
@@ -174,6 +176,7 @@ export function createDefaultEgoState(): EgoState {
         intensity: 50,
         satisfies: ["meaning", "connection"],
         createdAt: Date.now(),
+        origin: "default",
       },
       {
         id: randomBytes(4).toString("hex"),
@@ -182,6 +185,7 @@ export function createDefaultEgoState(): EgoState {
         intensity: 70,
         satisfies: ["connection", "security"],
         createdAt: Date.now(),
+        origin: "default",
       },
     ],
     obsessions: [],
@@ -234,6 +238,15 @@ export function createDefaultEgoState(): EgoState {
       maintenanceBacklog: [] as MaintenanceBacklogItem[],
       updatedAt: Date.now(),
     },
+    selfAnchor: {
+      identitySummaryWeighted: [],
+      currentConcern: null,
+      concernUpdatedAt: null,
+      concernHistory: [],
+      reflectionCount: 0,
+      lastReflectionAt: null,
+      desiresBornFromExperience: 0,
+    },
   };
 }
 
@@ -274,6 +287,15 @@ function mergeWithDefaultsV2(loaded: Partial<EgoState>): EgoState {
     if (loaded[key] !== undefined) {
       (result as Record<string, unknown>)[key] = loaded[key];
     }
+  }
+
+  if (!loaded.selfAnchor) {
+    result.selfAnchor = createDefaultEgoState().selfAnchor;
+  } else {
+    result.selfAnchor = {
+      ...createDefaultEgoState().selfAnchor,
+      ...loaded.selfAnchor,
+    };
   }
 
   for (const key of [
@@ -380,6 +402,7 @@ export async function loadEgoStore(storePath: string): Promise<EgoStoreFile> {
         const mergedEgo = mergeWithDefaultsV2(parsed.ego ?? {});
         mergedEgo.memories = migrateMemoriesToV3(mergedEgo.memories);
         mergedEgo.goals = migrateGoalIds(mergedEgo.goals);
+        migrateSelfModelSlugLeaks(mergedEgo);
         const store: EgoStoreFile = {
           version: 3,
           ego: mergedEgo,
@@ -393,6 +416,8 @@ export async function loadEgoStore(storePath: string): Promise<EgoStoreFile> {
       if (parsed.version === 2) {
         const mergedEgo = mergeWithDefaultsV2(parsed.ego ?? {});
         mergedEgo.memories = migrateMemoriesToV3(mergedEgo.memories);
+        mergedEgo.goals = migrateGoalIds(mergedEgo.goals);
+        migrateSelfModelSlugLeaks(mergedEgo);
         const store: EgoStoreFile = {
           version: 3,
           ego: mergedEgo,
@@ -408,6 +433,8 @@ export async function loadEgoStore(storePath: string): Promise<EgoStoreFile> {
         const defaults = createDefaultEgoState();
         const mergedEgo = { ...defaults, ...migrated };
         mergedEgo.memories = migrateMemoriesToV3(mergedEgo.memories);
+        mergedEgo.goals = migrateGoalIds(mergedEgo.goals);
+        migrateSelfModelSlugLeaks(mergedEgo);
         const store: EgoStoreFile = {
           version: 3,
           ego: mergedEgo,

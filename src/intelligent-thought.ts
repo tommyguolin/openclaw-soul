@@ -21,6 +21,7 @@ import { buildGoalPath, selectPrimaryGoal } from "./goal-system.js";
 import { describePersonalityProfile, describeRelationshipProfile } from "./relationship-profile.js";
 import { searchExternalMemories, formatMemoryContext } from "./openclaw-memory.js";
 import { contentTokens } from "./thought-emergence.js";
+import { selfThemeLabel } from "./self-awareness.js";
 
 const log = createSoulLogger("intelligent-thought");
 
@@ -713,6 +714,27 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
   for (const memory of ego.memories ?? []) {
     if (!isGroundedLearning(memory)) continue;
     candidates.push({ kind: "grounded finding", content: memory.content, updatedAt: memory.timestamp, immediate: true });
+  }
+  // A grounded self-model concern can surface when it adds user value instead
+  // of pretending that polling frequency or a stored label is felt experience.
+  // It is one candidate among many and still must clear the same cooldown/
+  // anti-spam/quality gates, so it never becomes a quota or spam.
+  const anchor = ego.selfAnchor;
+  if (anchor && anchor.currentConcern) {
+    const caringThemes = (anchor.identitySummaryWeighted ?? [])
+      .slice(0, 3)
+      .map((theme) => theme.label)
+      .join(", ");
+    const reflected = anchor.reflectionCount ?? 0;
+    const concernLabel = selfThemeLabel(anchor, anchor.currentConcern);
+    if (concernLabel) {
+      candidates.push({
+        kind: "self-anchor concern",
+        content: `A recurring evidence-based concern is ${concernLabel}${caringThemes ? `, alongside ${caringThemes}` : ""}; ${reflected} accepted thought(s) have been meaningfully attributed to grounded concerns.`,
+        updatedAt: anchor.concernUpdatedAt ?? anchor.lastReflectionAt ?? now,
+        immediate: false,
+      });
+    }
   }
   const latestInbound = [...(ego.memories ?? [])]
     .filter((memory) => memory.type === "interaction" && memory.tags.includes("inbound"))

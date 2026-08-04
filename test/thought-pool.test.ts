@@ -6,6 +6,8 @@ import test from "node:test";
 import { calculateAttentionScore, calculateThoughtPoolMetrics, inferEpistemicNature, ThoughtPool } from "../src/thought-pool.js";
 import { ThoughtCycleJournal } from "../src/thought-journal.js";
 import { ThoughtService } from "../src/thought-service.js";
+import { updateEgoStore } from "../src/ego-store.js";
+import { updateSelfAnchorFromMemory } from "../src/self-awareness.js";
 
 test("Thought Pool preserves complete long candidate content", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-thought-pool-long-"));
@@ -393,6 +395,42 @@ test("ThoughtService rejects a newly generated premise after the topic was resol
       executed: false, relatedNeeds: [], actionType: "none",
     }, undefined, ego);
     assert.equal((await new ThoughtPool(path.join(directory, "thought-pool.json")).load()).candidates.length, 0);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a cognition thought rejected by resolution is not counted as self-attributed", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-rejected-self-attribution-"));
+  const storePath = path.join(directory, "ego.json");
+  try {
+    const service = new ThoughtService({ storePath });
+    await service.recordInteractionWithText({
+      type: "inbound", text: "SSH 已经连接成功 192.168.1.206，也可以访问 /diskb/btc_1。",
+    });
+    await updateEgoStore(storePath, (ego) => {
+      const now = Date.now();
+      ego.userFacts.push({
+        id: "ssh-self-theme", category: "interest",
+        content: "SSH access to 192.168.1.206", confidence: 0.95, source: "explicit",
+        firstMentionedAt: now, updatedAt: now, timesConfirmed: 2,
+      });
+      updateSelfAnchorFromMemory(ego, now);
+      return ego;
+    });
+    const targetPool = new ThoughtPool(path.join(directory, "rejected-target-pool.json"));
+    type Internals = {
+      processCognitionWorkspaceCycle(cycle: any, targetPool: ThoughtPool, experimental: boolean): Promise<void>;
+    };
+    await (service as unknown as Internals).processCognitionWorkspaceCycle({
+      record: { emergence: {
+        outcome: "thought", thought: "也许 SSH access to 192.168.1.206 仍然连不上。", cognitiveMove: "question",
+      } },
+    }, targetPool, false);
+    const ego = await service.getEgoState();
+    assert.equal(ego.selfAnchor.reflectionCount, 0);
+    assert.deepEqual(ego.selfAnchor.concernHistory, []);
+    assert.equal((await targetPool.load()).candidates.length, 0);
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }

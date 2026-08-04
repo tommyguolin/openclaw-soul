@@ -91,6 +91,7 @@ import { CognitionRunner } from "./cognition/runner.js";
 import type { CognitionMode, CognitiveTemperament } from "./cognition/types.js";
 import { temperamentActivationConfig } from "./cognition/associative-expansion.js";
 import { inferCognitiveKind } from "./cognition/kind.js";
+import { updateSelfAnchorFromMemory, growDesireFromExperience, ownThought } from "./self-awareness.js";
 import { emergeFromWorkspace } from "./cognition/emergence.js";
 import { IntentionStore, resolveIntentionStorePath } from "./intention/store.js";
 import { buildUserDirectiveIntention, isExplicitUserDirective } from "./intention/formation.js";
@@ -1287,6 +1288,14 @@ export class ThoughtService {
           } }
           : {}),
       });
+      if (cycle) {
+        // Recompute from durable evidence. This is idempotent: quiet polling
+        // cannot strengthen a theme or count as reflection.
+        await updateEgoStore(this.storePath, (current) => {
+          updateSelfAnchorFromMemory(current);
+          return current;
+        });
+      }
       if ((cycle?.workspace.expansion?.added ?? 0) > 0) {
         const expansion = cycle!.workspace.expansion!;
         log.info(`Cognitive associative expansion: mode=${expansion.mode}, added=${expansion.added}, `
@@ -1386,6 +1395,13 @@ export class ThoughtService {
         resonance: Math.min(1, cycle.workspace.aggregateActivation),
         userRelevance: sourceItems.some((item) => item.trace.provenance === "user") ? 0.75 : 0.4,
       },
+    });
+    // Attribute only a thought that survived contradiction, stagnation, and
+    // candidate-quality gates. Unmatched thoughts remain explicitly unattributed.
+    await updateEgoStore(this.storePath, (current) => {
+      updateSelfAnchorFromMemory(current);
+      ownThought(current, emergence.thought!);
+      return current;
     });
     await targetPool.recordObservation(false);
     const eligible = experimental ? (await targetPool.getAttentionCandidatesV31(0.55, 1))[0] : undefined;
@@ -1970,6 +1986,14 @@ export class ThoughtService {
     log.debug(buildGoalSystemSummary(ego, maintenanceBacklog));
     await updateEgoStore(this.storePath, (current) => {
       recomputeGoalState(current);
+      // Let the self-anchor grow from experience alongside maintenance, so
+      // desires/wants crystallize out of recurring interaction themes rather
+      // than staying static defaults.
+      updateSelfAnchorFromMemory(current);
+      const born = growDesireFromExperience(current);
+      if (born.length > 0) {
+        log.info(`Self-awareness: ${born.length} desire(s) crystallized from experience`);
+      }
       current.mentalContext.maintenanceBacklog = maintenanceBacklog;
       current.mentalContext.updatedAt = Date.now();
       return current;

@@ -103,6 +103,12 @@ export interface Desire {
   satisfies: string[];
   createdAt: number;
   fulfilledAt?: number;
+  /** Where this desire came from. Missing means a legacy/default desire. */
+  origin?: "default" | "experience" | "user";
+  /** Stable self-model theme that produced an experience-born desire. */
+  originThemeId?: string;
+  /** Distinct durable evidence supporting an experience-born desire. */
+  evidenceIds?: string[];
 }
 
 export interface Fear {
@@ -230,6 +236,35 @@ export interface SoulMemory {
   /** Provenance strength for learned factual content. Missing means legacy/unverified. */
   evidenceKind?: "web" | "user" | "tool" | "model";
   evidenceSources?: string[];
+}
+
+export interface SelfTheme {
+  /** Stable machine identity; never shown directly to the user or model. */
+  themeId: string;
+  /** Human-readable concern derived from the supporting evidence. */
+  label: string;
+  /** Deterministic strength derived from distinct evidence, not polling count. */
+  weight: number;
+  lastSeenAt: number;
+  evidenceIds: string[];
+}
+
+/** A persistent, evidence-based self model. It does not claim subjective experience. */
+export interface SelfAnchor {
+  /** Structured, evolving concerns grounded in distinct facts and preferences. */
+  identitySummaryWeighted: SelfTheme[];
+  /** Stable themeId for the strongest current concern. */
+  currentConcern: string | null;
+  /** How the current concern was last updated. */
+  concernUpdatedAt: number | null;
+  /** A compact list of the thematic concerns Soul has cared about over time. */
+  concernHistory: Array<{ themeId: string; label: string; firstSeenAt: number; lastSeenAt: number; count: number }>;
+  /** Number of accepted thoughts that could be attributed to grounded concerns. */
+  reflectionCount: number;
+  /** Timestamp of the last self-reflection pass. */
+  lastReflectionAt: number | null;
+  /** Incremented whenever a new desire crystallizes from experience. */
+  desiresBornFromExperience: number;
 }
 
 export interface MentalContext {
@@ -431,6 +466,8 @@ export interface EgoState {
   proactiveTarget: string | null;
   userLanguage: string | null;
   recentUserMessages: string[];
+  /** Persistent evidence-based self model used for priorities and attribution. */
+  selfAnchor: SelfAnchor;
   activeTasks: AutonomousTask[];
   projectContexts: ProjectContext[];
   activeProjectRoot: string | null;
