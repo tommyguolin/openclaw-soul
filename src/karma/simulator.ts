@@ -15,7 +15,7 @@ export interface KarmaSimulationCheck {
 }
 
 export interface KarmaSimulationReport {
-  scenario: "accelerated-plasticity" | "restricted-adaptive" | "decaying-value-archetype";
+  scenario: "accelerated-plasticity" | "restricted-adaptive";
   virtualDays: number;
   virtualDecisions: number;
   passed: boolean;
@@ -44,29 +44,6 @@ function adaptiveCandidates(
       actionType: "proactive-check-in",
       basePriority: 75 - (options.gap ?? 4),
       relatedNeeds: ["connection", "meaning"],
-      selected: selected === "check-in",
-      adaptiveEligible: true,
-    },
-  ];
-}
-
-function archetypeCandidates(selected: "message" | "check-in" = "check-in"): KarmaCandidate[] {
-  return [
-    {
-      id: "message",
-      condition: "user-interaction:help-offer:candid-expression",
-      actionType: "send-message",
-      basePriority: 74,
-      relatedNeeds: ["connection"],
-      selected: selected === "message",
-      adaptiveEligible: true,
-    },
-    {
-      id: "check-in",
-      condition: "user-interaction:help-offer:generic-check-in",
-      actionType: "proactive-check-in",
-      basePriority: 75,
-      relatedNeeds: ["connection"],
       selected: selected === "check-in",
       adaptiveEligible: true,
     },
@@ -365,90 +342,6 @@ export async function runAdaptiveKarmaSimulation(): Promise<KarmaSimulationRepor
     const state = await store.load();
     return {
       scenario: "restricted-adaptive",
-      virtualDays: (virtualNow - start) / (24 * 60 * 60 * 1000),
-      virtualDecisions: decisions,
-      passed: checks.every((item) => item.passed),
-      checks,
-      checkpoints,
-      summary: summarizeKarmaState(state),
-    };
-  } finally {
-    await fs.promises.rm(directory, { recursive: true, force: true });
-  }
-}
-
-export async function runArchetypeKarmaSimulation(): Promise<KarmaSimulationReport> {
-  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-karma-archetype-"));
-  const filePath = path.join(directory, "karma-state.json");
-  const store = new KarmaStore(filePath);
-  const ego = createDefaultEgoState();
-  const start = Date.UTC(2026, 2, 1);
-  let virtualNow = start;
-  let decisions = 0;
-  const nextTime = (): number => {
-    virtualNow += 24 * 60 * 60 * 1000;
-    return virtualNow;
-  };
-  const seededShadow = new KarmaEngine("shadow", store, { archetype: "jane-eyre" });
-  const checks: KarmaSimulationCheck[] = [];
-  const checkpoints: Record<string, unknown> = {};
-  try {
-    const seeded = (await seededShadow.observeDecision(archetypeCandidates(), nextTime(), ego))!;
-    decisions += 1;
-    const initialMessage = appraisal(seeded, "message");
-    const initialPrior = initialMessage.contributions.find((item) => item.source === "value-archetype")?.value ?? 0;
-    checkpoints.seeded = { choice: seeded.shadowCandidateId, prior: initialPrior };
-    checks.push(check("low-strength-seed-visible", seeded.shadowCandidateId === "message"
-      && initialPrior > 0 && initialPrior <= 2,
-    "seed is visible and bounded while nudging the shadow choice", `${seeded.shadowCandidateId}:${initialPrior}`));
-
-    const unseeded = (await new KarmaEngine("shadow", store, { archetype: "none" })
-      .observeDecision(archetypeCandidates(), nextTime(), ego))!;
-    decisions += 1;
-    checks.push(check("configuration-reversal", unseeded.shadowCandidateId === "check-in"
-      && unseeded.valueArchetype === undefined,
-    "setting the archetype to none immediately restores unseeded appraisal", unseeded.shadowCandidateId));
-
-    const coldAdaptive = (await new KarmaEngine("adaptive", store, { archetype: "jane-eyre" })
-      .observeDecision(archetypeCandidates(), nextTime(), ego))!;
-    decisions += 1;
-    checks.push(check("seed-cannot-authorize-rerank", coldAdaptive.actualCandidateId === "check-in"
-      && !coldAdaptive.adaptiveApplied,
-    "archetype alone cannot satisfy grounded adaptive admission", `${coldAdaptive.actualCandidateId}:${coldAdaptive.adaptiveReason}`));
-
-    for (let index = 0; index < 8; index += 1) {
-      const training = (await seededShadow.observeDecision(archetypeCandidates("check-in"), nextTime(), ego))!;
-      decisions += 1;
-      await seededShadow.recordOutcome({
-        decisionId: training.id,
-        outcome: "success",
-        evidenceIds: [`archetype-lived-success:${index}`],
-        observedAt: nextTime(),
-      });
-    }
-    const experienced = (await seededShadow.observeDecision(archetypeCandidates(), nextTime(), ego))!;
-    decisions += 1;
-    const experiencedCheckIn = appraisal(experienced, "check-in");
-    const decayedPrior = Math.abs(experiencedCheckIn.contributions
-      .find((item) => item.source === "value-archetype")?.value ?? 0);
-    const learned = experiencedCheckIn.contributions
-      .find((item) => item.source === "learned-tendency")?.value ?? 0;
-    checkpoints.experienced = { choice: experienced.shadowCandidateId, decayedPrior, learned };
-    checks.push(check("experience-decays-seed", decayedPrior < 0.25,
-      "matching lived experience reduces the seed contribution", decayedPrior));
-    checks.push(check("experience-overrides-seed", experienced.shadowCandidateId === "check-in"
-      && learned > decayedPrior,
-    "grounded experience outweighs and can reverse the initial nudge", `${experienced.shadowCandidateId}:${learned}/${decayedPrior}`));
-
-    const restarted = (await new KarmaEngine("shadow", new KarmaStore(filePath), { archetype: "jane-eyre" })
-      .observeDecision(archetypeCandidates(), nextTime(), ego))!;
-    decisions += 1;
-    checks.push(check("restart-preserves-lived-learning", restarted.shadowCandidateId === "check-in",
-      "persisted experience remains dominant after restart", restarted.shadowCandidateId));
-
-    const state = await store.load();
-    return {
-      scenario: "decaying-value-archetype",
       virtualDays: (virtualNow - start) / (24 * 60 * 60 * 1000),
       virtualDecisions: decisions,
       passed: checks.every((item) => item.passed),

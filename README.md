@@ -261,7 +261,6 @@ All options have sensible defaults. Only configure what you need.
 | `cognitiveTemperament` | `balanced` | `openclaw config set plugins.entries.soul.config.cognitiveTemperament expansive` |
 | `expressionPolicy` | `legacy` | `openclaw config set plugins.entries.soul.config.expressionPolicy observe` |
 | `karmaMode` | `off` | `openclaw config set plugins.entries.soul.config.karmaMode shadow` |
-| `karmaArchetype` | `none` | `openclaw config set plugins.entries.soul.config.karmaArchetype jane-eyre` |
 | `checkIntervalMs` | `60000` | `openclaw config set plugins.entries.soul.config.checkIntervalMs 300000` |
 
 - **`autonomousActions`** — Allow Soul to edit files and run commands. When `false`, Soul can still read files and run diagnostics, but cannot modify anything. When `true`, Soul can fix bugs, edit its own code, and run any command.
@@ -271,7 +270,6 @@ All options have sensible defaults. Only configure what you need.
 - **`cognitiveTemperament`** — Controls associative breadth inside private cognition: `focused` favors near continuity, `balanced` is the default, and `expansive` permits more structurally bridged material. Active troubleshooting automatically narrows regardless of this setting.
 - **`expressionPolicy`** — `legacy` disables the feedback layer. With `cognitionMode=primary`, `observe` records objective reply/no-reply observations without changing behavior, while `adaptive` lets high-confidence explicit feedback adjust expression waiting time and value threshold only. No reply is recorded as uncertain, never as automatic rejection or annoyance.
 - **`karmaMode`** — `observe` records actual choices and grounded outcomes; `shadow` adds counterfactual ranking; `adaptive` can rerank only admitted low-risk proactive expression choices after enough distinct grounded evidence. Message delivery alone and model-only search fallback remain neutral; explicit useful/negative feedback and grounded web results provide the learning signal. Explicit tasks, tools, research execution, warnings, reporting, permissions, and safety gates stay on established routing.
-- **`karmaArchetype`** — Optional low-strength value seed. `jane-eyre` favors candid, autonomous, dignified, restrained behavior without imitating prose or a fictional persona. It cannot authorize adaptive routing, decays for an action as grounded experience accumulates, and can be removed immediately with `none`.
 - **`checkIntervalMs`** — Base thought-cycle interval in milliseconds. The default is 60 seconds; use a larger value to reduce background activity.
 
 When `autonomousActions` is enabled, periodic self-improvement uses `subagent-improve` when the OpenClaw subagent runtime is available. Otherwise it safely falls back to `observe-and-improve`; it does not disable an available subagent tool chain.
@@ -484,7 +482,6 @@ observations:
 ```bash
 npm run karma-lab -- --simulate
 npm run karma-lab -- --simulate adaptive
-npm run karma-lab -- --simulate archetype
 ```
 
 The Karma layer learns only from distinct success/failure evidence. No-progress,

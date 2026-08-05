@@ -273,8 +273,6 @@ type PluginConfig = {
   expressionPolicy?: "legacy" | "observe" | "adaptive";
   /** Outcome-grounded motivational learning; adaptive is restricted to admitted low-risk proactive choices. */
   karmaMode?: "off" | "observe" | "shadow" | "adaptive";
-  /** Optional low-strength literary value archetype. Disabled by default. */
-  karmaArchetype?: "none" | "jane-eyre";
 };
 // Note: `enabled` in PluginConfig is the inner service toggle (default: true).
 // The outer `plugins.entries.soul.enabled` (in openclaw.json) controls plugin loading.
@@ -377,7 +375,6 @@ const plugin = {
       cognitiveTemperament: { type: "string", enum: ["focused", "balanced", "expansive"], description: "Associative expansion style. balanced is the safe default; active troubleshooting always narrows automatically" },
       expressionPolicy: { type: "string", enum: ["legacy", "observe", "adaptive"], description: "Expression feedback policy. observe records feedback; adaptive adjusts expression timing/value only. Requires cognitionMode=primary" },
       karmaMode: { type: "string", enum: ["off", "observe", "shadow", "adaptive"], description: "Motivational plasticity mode. adaptive can rerank only admitted low-risk proactive choices after sufficient grounded evidence" },
-      karmaArchetype: { type: "string", enum: ["none", "jane-eyre"], description: "Optional low-strength value archetype. It decays as grounded experience accumulates and cannot authorize actions" },
       llm: {
         type: "object",
         additionalProperties: true,
@@ -532,7 +529,6 @@ const plugin = {
         cognitiveTemperament: config.cognitiveTemperament ?? "balanced",
         expressionPolicy: config.expressionPolicy ?? "legacy",
         karmaMode: config.karmaMode ?? "off",
-        karmaArchetype: config.karmaArchetype ?? "none",
         subAgentRunner,
       });
       serviceCreated = true;

@@ -4,7 +4,6 @@ import { summarizeKarmaState } from "./karma/lab.js";
 import {
   runAcceleratedKarmaSimulation,
   runAdaptiveKarmaSimulation,
-  runArchetypeKarmaSimulation,
 } from "./karma/simulator.js";
 import { KarmaStore, resolveKarmaStorePath } from "./karma/store.js";
 
@@ -18,9 +17,7 @@ async function main(): Promise<void> {
     const scenario = argument("--simulate");
     const report = scenario === "adaptive"
       ? await runAdaptiveKarmaSimulation()
-      : scenario === "archetype"
-        ? await runArchetypeKarmaSimulation()
-        : await runAcceleratedKarmaSimulation();
+      : await runAcceleratedKarmaSimulation();
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     if (!report.passed) process.exitCode = 1;
     return;

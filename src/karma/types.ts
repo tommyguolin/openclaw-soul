@@ -1,7 +1,6 @@
 import type { ActionType } from "../types.js";
 
 export type KarmaMode = "off" | "observe" | "shadow" | "adaptive";
-export type KarmaArchetypeId = "none" | "jane-eyre";
 
 export type DriveId = "care" | "competence" | "curiosity" | "honesty" | "continuity" | "restraint";
 
@@ -39,7 +38,7 @@ export interface KarmaCandidate {
 }
 
 export interface MotivationContribution {
-  source: DriveId | "learned-tendency" | "value-archetype";
+  source: DriveId | "learned-tendency";
   value: number;
   detail: string;
 }
@@ -65,8 +64,6 @@ export interface KarmaDecisionRecord {
   changedChoice: boolean;
   adaptiveApplied?: boolean;
   adaptiveReason?: string;
-  valueArchetype?: KarmaArchetypeId;
-  archetypeStrength?: number;
   appraisals: KarmaAppraisal[];
 }
 

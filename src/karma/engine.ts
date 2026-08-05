@@ -5,7 +5,6 @@ import type {
   DriveId,
   ExperienceEvent,
   KarmaAppraisal,
-  KarmaArchetypeId,
   KarmaCandidate,
   KarmaDecisionRecord,
   KarmaMode,
@@ -21,23 +20,6 @@ const clamp = (value: number, minimum: number, maximum: number): number =>
 const ADAPTIVE_MIN_UPDATES = 3;
 const ADAPTIVE_MIN_CONFIDENCE = 0.6;
 const ADAPTIVE_MAX_PRIORITY_GAP = 8;
-
-interface KarmaEngineOptions {
-  archetype?: KarmaArchetypeId;
-}
-
-const ARCHETYPE_ACTION_BIAS: Record<Exclude<KarmaArchetypeId, "none">, Partial<Record<ActionType, number>>> = {
-  // A value sketch, not character imitation: candid expression, autonomy,
-  // dignity, continuity, and restraint over generic approval-seeking outreach.
-  "jane-eyre": {
-    "send-message": 0.7,
-    "proactive-check-in": -0.3,
-    "self-reflect": 0.5,
-    "report-findings": 0.6,
-    "analyze-problem": 0.3,
-    none: 0.4,
-  },
-};
 
 const ACTION_DRIVES: Partial<Record<ActionType, Partial<Record<DriveId, number>>>> = {
   "send-message": { care: 0.8, continuity: 0.3, restraint: -0.9 },
@@ -121,7 +103,6 @@ function findTendency(state: KarmaStateFile, key: string): LearnedTendency | und
 function appraiseCandidate(
   state: KarmaStateFile,
   candidate: KarmaCandidate,
-  archetype: KarmaArchetypeId,
 ): KarmaAppraisal {
   const key = conditionKey(candidate);
   const contributions: MotivationContribution[] = [];
@@ -135,22 +116,6 @@ function appraiseCandidate(
     contributions.push({ source: drive.id, value, detail: `${drive.id} tension ${drive.tension.toFixed(2)}` });
   }
   const tendency = findTendency(state, key);
-  if (archetype !== "none") {
-    const bias = ARCHETYPE_ACTION_BIAS[archetype][candidate.actionType] ?? 0;
-    if (bias !== 0) {
-      // Matching lived experience gradually replaces the seed. The maximum
-      // contribution is deliberately small and cannot satisfy adaptive's
-      // grounded-learning admission rule by itself.
-      const effectiveStrength = 0.5 / (1 + (tendency?.updates ?? 0) / 4);
-      const value = bias * effectiveStrength * 4;
-      delta += value;
-      contributions.push({
-        source: "value-archetype",
-        value,
-        detail: `${archetype} seed at ${effectiveStrength.toFixed(2)} effective strength`,
-      });
-    }
-  }
   if (tendency && tendency.confidence > 0) {
     const value = tendency.weight * tendency.confidence * 8;
     delta += value;
@@ -233,15 +198,10 @@ function adaptiveChoice(
 }
 
 export class KarmaEngine {
-  readonly archetype: KarmaArchetypeId;
-
   constructor(
     readonly mode: Exclude<KarmaMode, "off">,
     readonly store: KarmaStore,
-    options: KarmaEngineOptions = {},
-  ) {
-    this.archetype = options.archetype ?? "none";
-  }
+  ) {}
 
   async observeDecision(candidates: KarmaCandidate[], now = Date.now(), ego: EgoState): Promise<KarmaDecisionRecord | undefined> {
     const actual = candidates.find((candidate) => candidate.selected);
@@ -254,7 +214,7 @@ export class KarmaEngine {
         drive.evidenceIds = tensions[drive.id].evidenceIds;
         drive.updatedAt = now;
       }
-      const appraisals = candidates.map((candidate) => appraiseCandidate(state, candidate, this.archetype));
+      const appraisals = candidates.map((candidate) => appraiseCandidate(state, candidate));
       const shadow = this.mode === "shadow" || this.mode === "adaptive"
         ? [...appraisals].sort((left, right) => right.shadowScore - left.shadowScore
           || right.basePriority - left.basePriority)[0]
@@ -275,10 +235,6 @@ export class KarmaEngine {
         ...(this.mode === "adaptive" ? {
           adaptiveApplied: adaptive.applied,
           adaptiveReason: adaptive.reason,
-        } : {}),
-        ...(this.archetype !== "none" ? {
-          valueArchetype: this.archetype,
-          archetypeStrength: 0.5,
         } : {}),
         appraisals,
       };

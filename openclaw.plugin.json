@@ -60,11 +60,6 @@
         "enum": ["off", "observe", "shadow", "adaptive"],
         "description": "Motivational plasticity mode. adaptive can rerank only admitted low-risk proactive choices after sufficient grounded evidence"
       },
-      "karmaArchetype": {
-        "type": "string",
-        "enum": ["none", "jane-eyre"],
-        "description": "Optional low-strength value archetype. It decays as grounded experience accumulates and cannot authorize actions"
-      },
       "llm": {
         "type": "object",
         "additionalProperties": true,
