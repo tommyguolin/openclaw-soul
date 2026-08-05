@@ -159,6 +159,28 @@ Controls feedback for proactive Expression Proposals and requires `cognitionMode
 
 A missing reply window is stored as `no-reply-window` with an `unclear` inference and does not count as negative feedback. Feedback state is stored in `~/.openclaw/soul/expression-feedback.json`. In primary mode with `expressionPolicy=observe` or `adaptive`, Soul logs a rolling seven-day proactive-help summary with sent, confirmed-helpful, engaged, negative, unknown, and feedback-coverage counts. Set the option back to `legacy` for an immediate policy rollback.
 
+### `karmaMode`
+
+| | |
+|---|---|
+| **Type** | `"off" \| "observe" \| "shadow"` |
+| **Default** | `"off"` |
+| **Command** | `openclaw config set plugins.entries.soul.config.karmaMode shadow` |
+
+Controls the first, non-adaptive rollout of outcome-grounded motivational
+learning.
+
+- `off` creates no Karma state and preserves existing behavior.
+- `observe` records actual candidate choices and their grounded action outcomes.
+- `shadow` also computes and persists a counterfactual motivation ranking while
+  leaving the production choice unchanged.
+
+State is stored in `~/.openclaw/soul/karma-state.json`. Successful and failed
+outcomes with distinct evidence can form bounded, reversible tendencies;
+no-progress, unknown, duplicate, and unsupported observations cannot reinforce
+them. This option never changes permissions, safety gates, or production
+routing. See [Motivational Plasticity and the Karma Shadow](docs/motivational-plasticity.md).
+
 ### `proactiveMessaging`
 
 | | |

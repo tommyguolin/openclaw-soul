@@ -46,6 +46,7 @@ That is useful, observable behavior, but it is not proof of consciousness.
 | Personality | Trait values, a personality profile, and a relationship profile | Operational but inferential |
 | Thought emergence | Activation, decay, associative retrieval, unresolved-tension activation, and workspace emergence | Operational |
 | Thought quality | Gates for fragments, forced associations, unsupported claims, repetition, and task residue | Operational |
+| Motivational plasticity | Evidence-grounded outcomes form bounded tendencies and counterfactual shadow rankings | Observe/shadow operational; adaptive routing withheld |
 | Self-attribution | Accepted thoughts can be attributed to persistent evidence-backed themes | Operational |
 | Awakening stages | Narrative stages from `unborn` to `awakened` | Narrative, not evidence of consciousness |
 

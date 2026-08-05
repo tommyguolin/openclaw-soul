@@ -5,6 +5,7 @@ import {
   flushPendingShareMessage,
   getActionCooldownState,
   isGoodTimeForMessage,
+  classifyBehaviorOutcome,
 } from "./action-executor.js";
 import type { ActionExecutorOptions } from "./action-executor.js";
 import type { SubAgentRunner } from "./autonomous-actions.js";
@@ -88,6 +89,9 @@ import {
 import { ActivationStore, resolveActivationStatePath } from "./cognition/activation-store.js";
 import { CognitiveJournal, resolveCognitiveJournalPath } from "./cognition/cognitive-journal.js";
 import { CognitionRunner } from "./cognition/runner.js";
+import { KarmaEngine } from "./karma/engine.js";
+import { KarmaStore, resolveKarmaStorePath } from "./karma/store.js";
+import type { KarmaMode } from "./karma/types.js";
 import type { CognitionMode, CognitiveTemperament } from "./cognition/types.js";
 import { temperamentActivationConfig } from "./cognition/associative-expansion.js";
 import { inferCognitiveKind } from "./cognition/kind.js";
@@ -337,6 +341,8 @@ export type ThoughtServiceOptions = {
   cognitiveTemperament?: CognitiveTemperament;
   /** Expression feedback policy. Disabled by default and independent of cognition. */
   expressionPolicy?: ExpressionPolicyMode;
+  /** Outcome-grounded motivational learning. observe records choices; shadow also computes counterfactual rankings. */
+  karmaMode?: KarmaMode;
   /** Subagent runner for autonomous task delegation (full tool chain) */
   subAgentRunner?: SubAgentRunner;
 };
@@ -389,6 +395,8 @@ export class ThoughtService {
   private expressionStore?: ExpressionStore;
   private expressionFeedbackStore?: ExpressionFeedbackStore;
   private expressionPolicy: ExpressionPolicyMode;
+  private karmaMode: KarmaMode;
+  private karmaEngine?: KarmaEngine;
   private thoughtEpisodeStore?: ThoughtEpisodeStore;
   private lastShadowThoughtAt = 0;
   private lastPoolAttentionAt = 0;
@@ -449,6 +457,20 @@ export class ThoughtService {
       ? options.cognitionMode : "legacy";
     this.expressionPolicy = options.expressionPolicy === "observe" || options.expressionPolicy === "adaptive"
       ? options.expressionPolicy : "legacy";
+    this.karmaMode = options.karmaMode === "observe" || options.karmaMode === "shadow"
+      ? options.karmaMode : "off";
+    if (options.karmaMode && !["off", "observe", "shadow"].includes(options.karmaMode)) {
+      log.warn(`Karma mode ${options.karmaMode} is not implemented; falling back to off`);
+    }
+    if (this.karmaMode !== "off") {
+      this.karmaEngine = new KarmaEngine(
+        this.karmaMode,
+        new KarmaStore(resolveKarmaStorePath(this.storePath)),
+      );
+      log.info(this.karmaMode === "shadow"
+        ? "Karma Shadow enabled (counterfactual motivation ranking only; production choices unchanged)"
+        : "Karma Observer enabled (choice and outcome recording only; production choices unchanged)");
+    }
     if (options.cognitionMode && !["legacy", "observe", "shadow", "primary"].includes(options.cognitionMode)) {
       log.warn(`Cognition mode ${options.cognitionMode} is not implemented; falling back to legacy`);
     }
@@ -1149,6 +1171,64 @@ export class ThoughtService {
     }
 
     return executionCandidate ?? candidates[0];
+  }
+
+  private async observeKarmaSelection(
+    opportunities: DetectedThoughtOpportunity[],
+    selected: DetectedThoughtOpportunity | undefined,
+    thought: Thought,
+    ego: EgoState,
+  ): Promise<void> {
+    if (!this.karmaEngine || !selected || opportunities.length === 0) return;
+    const selectedIndex = opportunities.indexOf(selected);
+    const candidates = opportunities.map((opportunity, index) => ({
+      id: `candidate-${index}-${opportunity.type}-${index === selectedIndex
+        ? thought.actionType ?? this.getOpportunityAction(opportunity, ego) ?? "none"
+        : this.getOpportunityAction(opportunity, ego) ?? "none"}`,
+      condition: `${opportunity.source}:${opportunity.type}:${opportunity.trigger}`,
+      actionType: (index === selectedIndex
+        ? thought.actionType ?? this.getOpportunityAction(opportunity, ego) ?? "none"
+        : this.getOpportunityAction(opportunity, ego) ?? "none") as ActionType,
+      basePriority: opportunity.priority,
+      relatedNeeds: opportunity.relatedNeeds,
+      selected: index === selectedIndex,
+    }));
+    if (selectedIndex < 0) return;
+    try {
+      const decision = await this.karmaEngine.observeDecision(candidates, Date.now(), ego);
+      if (!decision) return;
+      thought.actionParams = { ...(thought.actionParams ?? {}), karmaDecisionId: decision.id };
+      if (decision.changedChoice) {
+        log.info(`Karma shadow disagreement: actual=${decision.actualCandidateId}, shadow=${decision.shadowCandidateId}`);
+      }
+    } catch (error) {
+      log.warn(`Karma selection observation failed: ${String(error)}`);
+    }
+  }
+
+  private async recordKarmaOutcome(
+    thought: Thought,
+    actionResult: Awaited<ReturnType<typeof executeThoughtAction>>,
+    expressionProposalId?: string,
+  ): Promise<void> {
+    if (!this.karmaEngine) return;
+    const decisionId = typeof thought.actionParams?.karmaDecisionId === "string"
+      ? thought.actionParams.karmaDecisionId : undefined;
+    if (!decisionId) return;
+    const behaviorOutcome = classifyBehaviorOutcome(thought.actionType ?? "none", actionResult);
+    const outcome = behaviorOutcome === "success" ? "success"
+      : behaviorOutcome === "failed" ? "failure"
+        : "no-progress";
+    const evidenceIds = [
+      `action-result:${thought.id}`,
+      ...(actionResult.behaviorEntryId ? [`behavior:${actionResult.behaviorEntryId}`] : []),
+      ...(expressionProposalId ? [`expression:${expressionProposalId}`] : []),
+    ];
+    try {
+      await this.karmaEngine.recordOutcome({ decisionId, outcome, evidenceIds });
+    } catch (error) {
+      log.warn(`Karma outcome recording failed: ${String(error)}`);
+    }
   }
 
   private opportunityKey(opportunity: DetectedThoughtOpportunity): string {
@@ -2518,6 +2598,8 @@ export class ThoughtService {
       return;
     }
 
+    await this.observeKarmaSelection(cycleOpportunities, selectedOpportunity, thought, ego);
+
     const action = thought.actionType ?? "none";
     const privateSeed = !this.isExecutionThought(thought, selectedOpportunity)
       && action !== "send-message"
@@ -2778,6 +2860,8 @@ export class ThoughtService {
     } catch (err) {
       log.warn(`Expression outcome tracking failed for ${thought.actionType}: ${String(err)}`);
     }
+
+    await this.recordKarmaOutcome(thought, actionResult, expressionProposalId);
 
     if (actionResult.result.success) {
       const resultStr = typeof actionResult.result.result === "string"

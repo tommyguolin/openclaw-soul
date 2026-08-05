@@ -1,0 +1,89 @@
+import type { ActionType } from "../types.js";
+
+export type KarmaMode = "off" | "observe" | "shadow";
+
+export type DriveId = "care" | "competence" | "curiosity" | "honesty" | "continuity" | "restraint";
+
+export interface DriveState {
+  id: DriveId;
+  tension: number;
+  plasticity: number;
+  updatedAt: number;
+  evidenceIds: string[];
+}
+
+export interface LearnedTendency {
+  key: string;
+  condition: string;
+  actionType: ActionType;
+  weight: number;
+  confidence: number;
+  positiveEvidenceIds: string[];
+  negativeEvidenceIds: string[];
+  updates: number;
+  lastUpdatedAt: number;
+}
+
+export interface KarmaCandidate {
+  id: string;
+  condition: string;
+  actionType: ActionType;
+  basePriority: number;
+  relatedNeeds: string[];
+  selected?: boolean;
+}
+
+export interface MotivationContribution {
+  source: DriveId | "learned-tendency";
+  value: number;
+  detail: string;
+}
+
+export interface KarmaAppraisal {
+  candidateId: string;
+  conditionKey: string;
+  actionType: ActionType;
+  basePriority: number;
+  motivationDelta: number;
+  shadowScore: number;
+  contributions: MotivationContribution[];
+}
+
+export interface KarmaDecisionRecord {
+  id: string;
+  timestamp: number;
+  mode: Exclude<KarmaMode, "off">;
+  actualCandidateId: string;
+  shadowCandidateId?: string;
+  changedChoice: boolean;
+  appraisals: KarmaAppraisal[];
+}
+
+export type ExperienceOutcome = "success" | "failure" | "no-progress" | "unknown";
+
+export interface ExperienceEvent {
+  id: string;
+  decisionId: string;
+  conditionKey: string;
+  actionType: ActionType;
+  outcome: ExperienceOutcome;
+  effect: number;
+  evidenceIds: string[];
+  observedAt: number;
+}
+
+export interface KarmaStateFile {
+  version: 1;
+  updatedAt: number;
+  drives: DriveState[];
+  tendencies: LearnedTendency[];
+  decisions: KarmaDecisionRecord[];
+  experiences: ExperienceEvent[];
+}
+
+export interface KarmaOutcomeInput {
+  decisionId: string;
+  outcome: ExperienceOutcome;
+  evidenceIds: string[];
+  observedAt?: number;
+}

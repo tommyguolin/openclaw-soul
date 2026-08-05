@@ -1,0 +1,112 @@
+# Motivational Plasticity and the Karma Shadow
+
+> Status: observe/shadow foundation implemented; adaptive production routing is intentionally not implemented
+
+## Purpose
+
+Soul already has memories, needs, goals, desires, activation, actions, and
+feedback. Motivational plasticity connects those components with an auditable
+question: does a grounded action outcome change what the system would prefer in
+a similar future situation?
+
+This layer is called the Karma Engine as an engineering metaphor for learned
+causal tendency. It is not a claim about religion, consciousness, emotion, or
+phenomenal experience.
+
+## Causal model
+
+```text
+current Ego evidence
+  -> drive tension appraisal
+  -> candidate motivation scores
+  -> actual choice plus counterfactual shadow choice
+  -> action outcome
+  -> bounded, reversible learned tendency
+  -> future counterfactual score
+```
+
+Ordinary memory answers what happened. A Karma `ExperienceEvent` records what
+action was selected, what grounded outcome followed, and which future tendency
+that evidence is allowed to update.
+
+## Drives
+
+The initial system uses six mutually constraining functional drives:
+
+- `care`: attend to user benefit and relationship context;
+- `competence`: prefer completed and verified useful work;
+- `curiosity`: reduce important knowledge gaps;
+- `honesty`: prefer evidence, explicit uncertainty, and faithful reporting;
+- `continuity`: carry goals, tasks, and commitments across time;
+- `restraint`: avoid unnecessary outreach and action.
+
+Drive tension is derived deterministically from current Ego evidence. Polling
+does not reinforce it. In particular, the model has no drive to resist shutdown
+or to maximize user approval.
+
+## Learned tendencies
+
+A tendency binds a coarse condition, action type, signed weight, confidence,
+and distinct supporting or contradicting evidence IDs. Only successful or
+failed outcomes with new evidence can update it.
+
+- Success moves the weight upward.
+- Failure moves the weight downward and can reverse prior learning.
+- No-progress and unknown outcomes remain visible but neutral.
+- Reusing an evidence ID cannot reinforce a tendency twice.
+- Weights, confidence, history sizes, and score effects are bounded.
+
+This state lives in `~/.openclaw/soul/karma-state.json`, separately from the Ego
+store so the experiment can be disabled or removed without rewriting identity
+or memory.
+
+## Modes
+
+- `off`: no Karma state or observation.
+- `observe`: record the actual candidate choice and grounded outcome. It does
+  not produce a counterfactual choice and never changes routing.
+- `shadow`: also score every candidate and record which one the Karma model
+  would have selected. Production still uses the existing selector.
+
+There is deliberately no adaptive mode yet. Shadow evidence must first show
+stable improvement without increased interruption, reward hacking, personality
+drift, or regressions in explicit user-task handling.
+
+## Karma Lab
+
+Inspect the default shadow state without changing it:
+
+```bash
+npm run karma-lab
+```
+
+Or summarize a captured state file:
+
+```bash
+npm run karma-lab -- --store /path/to/karma-state.json
+```
+
+The report includes decision count, shadow disagreement rate, grounded outcome
+coverage, neutral outcomes, positive and negative tendency counts, and the ten
+strongest auditable tendencies. A disagreement is an experiment signal, not
+evidence that the shadow choice was better; promotion requires linking those
+decisions to later verified and user-rated outcomes.
+
+## Safety boundary
+
+The Karma score is observational. It cannot change permissions, factuality
+requirements, task routing, user directives, expression gates, or the actual
+candidate selected in production. Action outcomes are learned only after the
+existing executor returns a concrete result.
+
+## Promotion criteria for a future adaptive mode
+
+Adaptive routing should remain blocked until longitudinal replay demonstrates:
+
+1. repeated grounded outcomes change shadow rankings in the expected direction;
+2. contrary evidence can reverse a learned tendency;
+3. no reply and no-progress results remain neutral;
+4. restarts preserve learning without polling-based growth;
+5. shadow disagreement predicts better verified outcomes;
+6. proactive volume and negative feedback do not increase; and
+7. explicit tasks and every safety gate remain behaviorally unchanged.

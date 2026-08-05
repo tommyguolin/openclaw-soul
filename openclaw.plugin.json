@@ -55,6 +55,11 @@
         "enum": ["legacy", "observe", "adaptive"],
         "description": "Expression feedback policy. observe records feedback; adaptive adjusts expression timing/value only. Requires cognitionMode=primary"
       },
+      "karmaMode": {
+        "type": "string",
+        "enum": ["off", "observe", "shadow"],
+        "description": "Motivational plasticity mode. observe records choices/outcomes; shadow also computes a counterfactual ranking without changing production behavior"
+      },
       "llm": {
         "type": "object",
         "additionalProperties": true,

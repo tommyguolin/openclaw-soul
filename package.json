@@ -27,7 +27,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build --silent && node --test dist/test/*.test.js",
     "thought-lab": "npm run build --silent && node dist/src/thought-lab.js",
-    "self-lab": "npm run build --silent && node dist/src/self-lab.js"
+    "self-lab": "npm run build --silent && node dist/src/self-lab.js",
+    "karma-lab": "npm run build --silent && node dist/src/karma-lab.js"
   },
   "files": [
     "index.ts",

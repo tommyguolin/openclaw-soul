@@ -430,7 +430,7 @@ function isNoProgressResult(value: unknown): boolean {
   return /^(skipped-|no-)|^cooldown$/.test(text);
 }
 
-function classifyBehaviorOutcome(
+export function classifyBehaviorOutcome(
   actionType: ActionType,
   actionResult: { result: ActionResult; metricsChanged: MetricDelta[] },
 ): BehaviorOutcome {

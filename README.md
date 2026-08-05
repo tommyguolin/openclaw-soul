@@ -260,6 +260,7 @@ All options have sensible defaults. Only configure what you need.
 | `cognitionMode` | `legacy` | `openclaw config set plugins.entries.soul.config.cognitionMode observe` |
 | `cognitiveTemperament` | `balanced` | `openclaw config set plugins.entries.soul.config.cognitiveTemperament expansive` |
 | `expressionPolicy` | `legacy` | `openclaw config set plugins.entries.soul.config.expressionPolicy observe` |
+| `karmaMode` | `off` | `openclaw config set plugins.entries.soul.config.karmaMode shadow` |
 | `checkIntervalMs` | `60000` | `openclaw config set plugins.entries.soul.config.checkIntervalMs 300000` |
 
 - **`autonomousActions`** — Allow Soul to edit files and run commands. When `false`, Soul can still read files and run diagnostics, but cannot modify anything. When `true`, Soul can fix bugs, edit its own code, and run any command.
@@ -268,6 +269,7 @@ All options have sensible defaults. Only configure what you need.
 - **`cognitionMode`** — `legacy` keeps current behavior. `observe` records activation without an LLM. `shadow` generates private thoughts into an isolated experiment pool. `primary` makes Activation/Workspace the ordinary private-thought source while keeping operational detectors and every existing expression/action safety gate.
 - **`cognitiveTemperament`** — Controls associative breadth inside private cognition: `focused` favors near continuity, `balanced` is the default, and `expansive` permits more structurally bridged material. Active troubleshooting automatically narrows regardless of this setting.
 - **`expressionPolicy`** — `legacy` disables the feedback layer. With `cognitionMode=primary`, `observe` records objective reply/no-reply observations without changing behavior, while `adaptive` lets high-confidence explicit feedback adjust expression waiting time and value threshold only. No reply is recorded as uncertain, never as automatic rejection or annoyance.
+- **`karmaMode`** — `observe` records actual choices and grounded outcomes; `shadow` also records the motivational choice Karma would have made, without changing production routing or safety gates. Learned tendencies are bounded, reversible, evidence-deduplicated, and stored separately from Ego state.
 - **`checkIntervalMs`** — Base thought-cycle interval in milliseconds. The default is 60 seconds; use a larger value to reduce background activity.
 
 When `autonomousActions` is enabled, periodic self-improvement uses `subagent-improve` when the OpenClaw subagent runtime is available. Otherwise it safely falls back to `observe-and-improve`; it does not disable an available subagent tool chain.
@@ -463,6 +465,20 @@ patterns may produce mentor guidance. Delivered guidance is linked to expression
 feedback so adopted, useful, corrected, badly timed, and rejected advice changes
 future cooldown and eligibility. These patterns remain hypotheses the user can
 correct; they are not diagnoses or authority over the user's choices.
+
+## Karma Laboratory
+
+With `karmaMode=shadow`, Soul records actual opportunity choices, bounded
+counterfactual motivation scores, and grounded executor outcomes without
+changing production routing. Inspect the accumulated experiment state with:
+
+```bash
+npm run karma-lab
+```
+
+The Karma layer learns only from distinct success/failure evidence. No-progress,
+unknown, and duplicate observations remain neutral, and contrary evidence can
+reverse a tendency. See [the motivational plasticity design](docs/motivational-plasticity.md).
 
 ## Internationalization
 
