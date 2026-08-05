@@ -7,7 +7,11 @@ import { createDefaultEgoState } from "../src/ego-store.js";
 import { KarmaEngine } from "../src/karma/engine.js";
 import { summarizeKarmaState } from "../src/karma/lab.js";
 import { KarmaStore } from "../src/karma/store.js";
-import { runAcceleratedKarmaSimulation, runAdaptiveKarmaSimulation } from "../src/karma/simulator.js";
+import {
+  runAcceleratedKarmaSimulation,
+  runAdaptiveKarmaSimulation,
+  runArchetypeKarmaSimulation,
+} from "../src/karma/simulator.js";
 import type { KarmaCandidate } from "../src/karma/types.js";
 import { ThoughtService } from "../src/thought-service.js";
 import type { EgoState, Thought } from "../src/types.js";
@@ -229,4 +233,13 @@ test("restricted adaptive simulation admits grounded proactive reranking but pre
   assert.equal(report.checks.length, 5);
   assert.equal(report.checks.find((item) => item.name === "protected-baseline")?.passed, true);
   assert.equal(report.checks.find((item) => item.name === "contrary-evidence-rollback")?.passed, true);
+});
+
+test("value archetype simulation stays weak, reversible, and subordinate to lived experience", async () => {
+  const report = await runArchetypeKarmaSimulation();
+  assert.equal(report.passed, true, report.checks.filter((item) => !item.passed)
+    .map((item) => `${item.name}: ${item.actual}`).join("; "));
+  assert.equal(report.checks.length, 6);
+  assert.equal(report.checks.find((item) => item.name === "seed-cannot-authorize-rerank")?.passed, true);
+  assert.equal(report.checks.find((item) => item.name === "experience-overrides-seed")?.passed, true);
 });

@@ -81,6 +81,20 @@ and every execution-focused opportunity remain on the established router. An
 omitted admission bit is treated as protected. Contrary grounded outcomes can
 reverse the tendency and immediately return control to baseline routing.
 
+## Value archetype seed
+
+`karmaArchetype=none` is the default. The initial optional preset,
+`jane-eyre`, is a small engineering sketch of candid expression, autonomy,
+dignity, continuity, and restraint. It does not imitate a character's language
+or claim to reproduce a personality.
+
+The seed contributes at most two score points, is separately identified in
+every appraisal, and cannot count as the grounded learned advantage required by
+adaptive routing. For each action, its effective strength decays as verified
+outcomes accumulate; bounded learned tendency can therefore override it. The
+seed is configuration rather than identity state, so setting it back to `none`
+removes it immediately without rewriting memories or Ego data.
+
 ## Karma Lab
 
 Inspect the default shadow state without changing it:
@@ -104,6 +118,12 @@ Run the separate restricted-adaptive promotion and rollback scenario:
 
 ```bash
 npm run karma-lab -- --simulate adaptive
+```
+
+Run the value-seed decay, reversal, and restart scenario:
+
+```bash
+npm run karma-lab -- --simulate archetype
 ```
 
 Or summarize a captured state file:

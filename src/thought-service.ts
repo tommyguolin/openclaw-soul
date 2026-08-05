@@ -91,7 +91,7 @@ import { CognitiveJournal, resolveCognitiveJournalPath } from "./cognition/cogni
 import { CognitionRunner } from "./cognition/runner.js";
 import { KarmaEngine } from "./karma/engine.js";
 import { KarmaStore, resolveKarmaStorePath } from "./karma/store.js";
-import type { KarmaMode } from "./karma/types.js";
+import type { KarmaArchetypeId, KarmaMode } from "./karma/types.js";
 import type { CognitionMode, CognitiveTemperament } from "./cognition/types.js";
 import { temperamentActivationConfig } from "./cognition/associative-expansion.js";
 import { inferCognitiveKind } from "./cognition/kind.js";
@@ -343,6 +343,8 @@ export type ThoughtServiceOptions = {
   expressionPolicy?: ExpressionPolicyMode;
   /** Outcome-grounded motivational learning. observe records choices; shadow also computes counterfactual rankings. */
   karmaMode?: KarmaMode;
+  /** Optional low-strength value seed; experience decays and can override it. */
+  karmaArchetype?: KarmaArchetypeId;
   /** Subagent runner for autonomous task delegation (full tool chain) */
   subAgentRunner?: SubAgentRunner;
 };
@@ -466,6 +468,7 @@ export class ThoughtService {
       this.karmaEngine = new KarmaEngine(
         this.karmaMode,
         new KarmaStore(resolveKarmaStorePath(this.storePath)),
+        { archetype: options.karmaArchetype === "jane-eyre" ? "jane-eyre" : "none" },
       );
       log.info(this.karmaMode === "adaptive"
         ? "Karma Adaptive enabled (grounded reranking for admitted low-risk proactive choices only)"
