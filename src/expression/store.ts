@@ -23,7 +23,8 @@ export class ExpressionStore {
     return { version: 1, updatedAt: Date.now(), proposals: [] };
   }
 
-  async propose(input: Pick<ExpressionProposal, "sourceType" | "sourceId" | "content" | "reason">): Promise<ExpressionProposal> {
+  async propose(input: Pick<ExpressionProposal, "sourceType" | "sourceId" | "content" | "reason">
+    & Partial<Pick<ExpressionProposal, "karmaDecisionId">>): Promise<ExpressionProposal> {
     const file = await this.load();
     const existing = file.proposals.find((item) => item.sourceType === input.sourceType
       && item.sourceId === input.sourceId && item.status === "pending");
@@ -33,6 +34,17 @@ export class ExpressionStore {
     };
     file.proposals.push(proposal);
     file.proposals = file.proposals.sort((a, b) => b.createdAt - a.createdAt).slice(0, 500);
+    file.updatedAt = Date.now();
+    await this.save(file);
+    return proposal;
+  }
+
+  async linkKarmaDecision(id: string, karmaDecisionId: string): Promise<ExpressionProposal | undefined> {
+    const file = await this.load();
+    const proposal = file.proposals.find((item) => item.id === id);
+    if (!proposal) return undefined;
+    if (proposal.karmaDecisionId === karmaDecisionId) return proposal;
+    proposal.karmaDecisionId = karmaDecisionId;
     file.updatedAt = Date.now();
     await this.save(file);
     return proposal;

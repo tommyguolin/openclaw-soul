@@ -105,7 +105,11 @@ import {
   ExpressionFeedbackStore, resolveExpressionFeedbackPath,
   type ExpressionPolicyMode,
 } from "./expression/feedback-store.js";
-import { summarizeProactiveHelpQuality } from "./expression/feedback.js";
+import {
+  summarizeProactiveHelpQuality,
+  type ExpressionFeedbackEvent,
+} from "./expression/feedback.js";
+import type { ExpressionProposal } from "./expression/types.js";
 import { ThoughtEpisodeStore, resolveThoughtEpisodeStorePath } from "./cognition/thought-store.js";
 import { buildUserLanguageInstruction, supportsLocalMessageTemplate } from "./language-context.js";
 import { buildGoalSystemSummary, recomputeGoalState } from "./goal-system.js";
@@ -1266,8 +1270,15 @@ export class ThoughtService {
     const decisionId = typeof thought.actionParams?.karmaDecisionId === "string"
       ? thought.actionParams.karmaDecisionId : undefined;
     if (!decisionId) return;
-    const behaviorOutcome = classifyBehaviorOutcome(thought.actionType ?? "none", actionResult);
-    const outcome = behaviorOutcome === "success" ? "success"
+    const actionType = thought.actionType ?? "none";
+    const behaviorOutcome = classifyBehaviorOutcome(actionType, actionResult);
+    const feedbackGatedOutreach = actionType === "send-message" || actionType === "proactive-check-in";
+    const modelOnlySearch = actionType === "search-web"
+      && (actionResult.result.data?.fallback === true
+        || actionResult.result.data?.skippedWebSearch === true
+        || !(Number(actionResult.result.data?.resultCount) > 0));
+    const outcome = feedbackGatedOutreach || modelOnlySearch ? "no-progress"
+      : behaviorOutcome === "success" ? "success"
       : behaviorOutcome === "failed" ? "failure"
         : "no-progress";
     const evidenceIds = [
@@ -1279,6 +1290,30 @@ export class ThoughtService {
       await this.karmaEngine.recordOutcome({ decisionId, outcome, evidenceIds });
     } catch (error) {
       log.warn(`Karma outcome recording failed: ${String(error)}`);
+    }
+  }
+
+  private async recordKarmaExpressionFeedback(
+    proposal: ExpressionProposal,
+    feedback: ExpressionFeedbackEvent,
+  ): Promise<void> {
+    if (!this.karmaEngine || !proposal.karmaDecisionId || feedback.inference.confidence < 0.7) return;
+    const positive = feedback.inference.label === "useful" || feedback.inference.label === "adopted";
+    const negative = ["already-known", "corrected", "annoying", "bad-timing", "not-useful"]
+      .includes(feedback.inference.label);
+    if (!positive && !negative) return;
+    try {
+      await this.karmaEngine.recordOutcome({
+        decisionId: proposal.karmaDecisionId,
+        outcome: positive ? "success" : "failure",
+        evidenceIds: [
+          `expression-feedback:${feedback.id}`,
+          ...(feedback.replySourceId ? [`reply:${feedback.replySourceId}`] : []),
+        ],
+        observedAt: feedback.observedAt,
+      });
+    } catch (error) {
+      log.warn(`Karma expression feedback recording failed: ${String(error)}`);
     }
   }
 
@@ -2781,6 +2816,8 @@ export class ThoughtService {
     if (!this.expressionStore || !this.tracksUserVisibleExpression(thought.actionType)) return undefined;
     const existingProposalId = typeof thought.actionParams?.expressionProposalId === "string"
       ? thought.actionParams.expressionProposalId : undefined;
+    const karmaDecisionId = typeof thought.actionParams?.karmaDecisionId === "string"
+      ? thought.actionParams.karmaDecisionId : undefined;
     const expressed = this.actionResultWasExpressed(actionResult);
     let proposalId = existingProposalId;
     if (!proposalId) {
@@ -2792,8 +2829,12 @@ export class ThoughtService {
         reason: expressed
           ? `A ${thought.actionType} message was delivered to the user.`
           : `A ${thought.actionType} message was considered for proactive delivery.`,
+        ...(karmaDecisionId ? { karmaDecisionId } : {}),
       });
       proposalId = proposal.id;
+    }
+    if (karmaDecisionId) {
+      await this.expressionStore.linkKarmaDecision(proposalId, karmaDecisionId);
     }
     await this.expressionStore.resolve(
       proposalId,
@@ -4152,6 +4193,7 @@ If there are no new preferences, return an empty array: []`;
           classifiedMemory.sourceMessageId || classifiedMemory.id,
           signals,
         );
+        await this.recordKarmaExpressionFeedback(proposal, feedback);
         await updateEgoStore(this.storePath, (ego) => {
           applyGuidanceFeedback(ego, proposal.id, feedback.inference.label);
           return ego;

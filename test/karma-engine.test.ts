@@ -14,6 +14,8 @@ import {
 } from "../src/karma/simulator.js";
 import type { KarmaCandidate } from "../src/karma/types.js";
 import { ThoughtService } from "../src/thought-service.js";
+import { ExpressionStore } from "../src/expression/store.js";
+import { isLLMErrorContent } from "../src/llm-errors.js";
 import type { EgoState, Thought } from "../src/types.js";
 
 async function fixture(mode: "observe" | "shadow" = "shadow") {
@@ -242,6 +244,115 @@ test("ThoughtService never manufactures a post-hoc adaptive decision after gener
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
+});
+
+test("delivered outreach stays neutral until explicit expression feedback reaches Karma", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-karma-feedback-"));
+  try {
+    const egoPath = path.join(directory, "ego.json");
+    const service = new ThoughtService({
+      storePath: egoPath, karmaMode: "shadow", cognitionMode: "primary", expressionPolicy: "adaptive",
+    });
+    const ego = createDefaultEgoState();
+    const opportunity = {
+      type: "help-offer", trigger: "need", source: "scheduled", triggerDetail: "Offer useful help",
+      priority: 75, relatedNeeds: ["connection", "meaning"], motivation: "Help",
+      suggestedAction: "proactive-check-in",
+    } as any;
+    const thought: Thought = {
+      id: "feedback-gated-thought", type: "help-offer", content: "Here is a concrete suggestion.",
+      trigger: "need", source: "scheduled", triggerDetail: "help", motivation: "help",
+      targetMetrics: [], priority: 75, createdAt: 1, expiresAt: 2, executed: false,
+      relatedNeeds: ["connection", "meaning"], actionType: "proactive-check-in",
+    };
+    const internals = service as unknown as {
+      observeKarmaSelection(items: any[], selected: any, thought: Thought, ego: EgoState): Promise<void>;
+      recordExpressionOutcome(thought: Thought, result: any): Promise<string | undefined>;
+      recordKarmaOutcome(thought: Thought, result: any, expressionProposalId?: string): Promise<void>;
+      recordKarmaExpressionFeedback(proposal: any, feedback: any): Promise<void>;
+    };
+    await internals.observeKarmaSelection([opportunity], opportunity, thought, ego);
+    const delivered = {
+      result: { type: "proactive-check-in", success: true, result: "sent suggestion" },
+      metricsChanged: [], behaviorEntryId: "delivered-behavior",
+    };
+    const proposalId = await internals.recordExpressionOutcome(thought, delivered);
+    await internals.recordKarmaOutcome(thought, delivered, proposalId);
+    const karmaStore = new KarmaStore(path.join(directory, "karma-state.json"));
+    const neutral = await karmaStore.load();
+    assert.equal(neutral.experiences[0]?.outcome, "no-progress");
+    assert.equal(neutral.tendencies.length, 0);
+
+    const proposal = (await new ExpressionStore(path.join(directory, "expression-proposals.json")).load())
+      .proposals.find((item) => item.id === proposalId)!;
+    assert.equal(proposal.karmaDecisionId, thought.actionParams?.karmaDecisionId);
+    await internals.recordKarmaExpressionFeedback(proposal, {
+      id: "feedback-positive", proposalId, replySourceId: "reply-positive", observedAt: 10,
+      observations: ["explicit-positive", "reply-related"],
+      inference: { label: "useful", confidence: 0.9, observations: ["explicit-positive", "reply-related"] },
+    });
+    const positive = await karmaStore.load();
+    assert.equal(positive.tendencies[0]?.updates, 1);
+    assert.ok((positive.tendencies[0]?.weight ?? 0) > 0);
+
+    await internals.recordKarmaExpressionFeedback(proposal, {
+      id: "feedback-negative", proposalId, replySourceId: "reply-negative", observedAt: 20,
+      observations: ["explicit-negative", "reply-related"],
+      inference: { label: "not-useful", confidence: 0.9, observations: ["explicit-negative", "reply-related"] },
+    });
+    const corrected = await karmaStore.load();
+    assert.equal(corrected.tendencies[0]?.updates, 2);
+    assert.ok((corrected.tendencies[0]?.weight ?? 1) <= 0);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("model-only search is neutral for Karma while grounded web results may reinforce", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-karma-search-"));
+  try {
+    const egoPath = path.join(directory, "ego.json");
+    const service = new ThoughtService({ storePath: egoPath, karmaMode: "shadow" });
+    const ego = createDefaultEgoState();
+    const opportunity = {
+      type: "conversation-replay", trigger: "curiosity", source: "user-interaction",
+      triggerDetail: "Research a claim", priority: 70, relatedNeeds: ["growth"],
+      motivation: "Research", suggestedAction: "search-web",
+    } as any;
+    const internals = service as unknown as {
+      observeKarmaSelection(items: any[], selected: any, thought: Thought, ego: EgoState): Promise<void>;
+      recordKarmaOutcome(thought: Thought, result: any): Promise<void>;
+    };
+    const makeThought = (id: string): Thought => ({
+      id, type: "conversation-replay", content: "Research the claim", trigger: "curiosity",
+      source: "user-interaction", triggerDetail: "claim", motivation: "research", targetMetrics: [],
+      priority: 70, createdAt: 1, expiresAt: 2, executed: false, relatedNeeds: ["growth"], actionType: "search-web",
+    });
+    const fallback = makeThought("fallback-search");
+    await internals.observeKarmaSelection([opportunity], opportunity, fallback, ego);
+    await internals.recordKarmaOutcome(fallback, {
+      result: { type: "search-web", success: true, result: "model answer", data: { fallback: true } },
+      metricsChanged: [{ need: "growth", delta: 2, reason: "model fallback" }],
+    });
+    const store = new KarmaStore(path.join(directory, "karma-state.json"));
+    assert.equal((await store.load()).tendencies.length, 0);
+
+    const grounded = makeThought("grounded-search");
+    await internals.observeKarmaSelection([opportunity], opportunity, grounded, ego);
+    await internals.recordKarmaOutcome(grounded, {
+      result: { type: "search-web", success: true, result: "verified web result", data: { resultCount: 3 } },
+      metricsChanged: [{ need: "growth", delta: 8, reason: "web evidence" }],
+    });
+    assert.equal((await store.load()).tendencies[0]?.updates, 1);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("OpenClaw empty-response sentinel is rejected without matching ordinary prose", () => {
+  assert.equal(isLLMErrorContent("No response from OpenClaw."), true);
+  assert.equal(isLLMErrorContent("No response from the model"), true);
+  assert.equal(isLLMErrorContent("There was no response from OpenClaw yesterday, so I investigated it."), false);
 });
 
 test("accelerated Karma simulation passes reinforcement, reversal, neutrality, persistence, and safety checks", async () => {

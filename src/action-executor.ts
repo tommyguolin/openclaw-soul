@@ -448,6 +448,12 @@ export function classifyBehaviorOutcome(
   if (isNoProgressResult(resultStr)) {
     return "irrelevant";
   }
+  if (actionType === "search-web"
+    && (actionResult.result.data?.fallback === true
+      || actionResult.result.data?.skippedWebSearch === true
+      || !(Number(actionResult.result.data?.resultCount) > 0))) {
+    return "irrelevant";
+  }
   if (actionResult.result.success === false) {
     return "failed";
   }

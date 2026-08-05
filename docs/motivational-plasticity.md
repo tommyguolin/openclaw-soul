@@ -53,6 +53,11 @@ failed outcomes with new evidence can update it.
 - Success moves the weight upward.
 - Failure moves the weight downward and can reverse prior learning.
 - No-progress and unknown outcomes remain visible but neutral.
+- Delivering an ordinary proactive message is neutral by itself. Only explicit
+  `useful`/`adopted` feedback reinforces it; explicit negative feedback,
+  correction, bad timing, or already-known feedback can weaken it.
+- Model-only search fallback is neutral. Search reinforcement requires grounded
+  web results; tool failure or missing evidence cannot count as success.
 - Reusing an evidence ID cannot reinforce a tendency twice.
 - Evidence deduplication uses a larger bounded window than the short readable
   positive/negative evidence excerpts, so display pruning cannot re-enable an

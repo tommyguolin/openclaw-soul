@@ -14,6 +14,8 @@ export interface ExpressionProposal {
   withheldReason?: WithheldReason;
   createdAt: number;
   evaluatedAt?: number;
+  /** Links delayed user feedback back to the motivating decision. */
+  karmaDecisionId?: string;
 }
 
 export interface ExpressionStoreFile {

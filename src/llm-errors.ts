@@ -16,6 +16,7 @@ export const LLM_ERROR_PATTERNS: RegExp[] = [
   /failed to generate/i,
   /please try again.*increase.*timeout/i,
   /increase `?agents\.defaults\.timeoutSeconds`?/i,
+  /^(?:no|empty) response(?: from (?:openclaw|the (?:model|provider|gateway)))?[.!]?\s*$/i,
   /529/i, // MiniMax overloaded
 ];
 
