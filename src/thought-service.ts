@@ -1185,7 +1185,9 @@ export class ThoughtService {
     ego: EgoState,
   ): Promise<void> {
     if (!this.karmaEngine || !selected || opportunities.length === 0) return;
-    if (this.karmaMode === "adaptive" && typeof thought.actionParams?.karmaDecisionId === "string") return;
+    // Adaptive decisions are recorded before generation so they can affect the
+    // chosen opportunity. Never create a second, post-hoc adaptive decision.
+    if (this.karmaMode === "adaptive") return;
     const selectedIndex = opportunities.indexOf(selected);
     const candidates = opportunities.map((opportunity, index) => ({
       id: `candidate-${index}-${opportunity.type}-${index === selectedIndex
@@ -2662,7 +2664,15 @@ export class ThoughtService {
     }
 
     if (karmaDecisionId) {
-      thought.actionParams = { ...(thought.actionParams ?? {}), karmaDecisionId };
+      const predictedAction = selectedOpportunity
+        ? this.getOpportunityAction(selectedOpportunity, ego) ?? "none"
+        : "none";
+      const executedAction = thought.actionType ?? "none";
+      if (predictedAction === executedAction) {
+        thought.actionParams = { ...(thought.actionParams ?? {}), karmaDecisionId };
+      } else {
+        log.warn(`Karma outcome attribution skipped: predicted=${predictedAction}, generated=${executedAction}`);
+      }
     }
     await this.observeKarmaSelection(cycleOpportunities, selectedOpportunity, thought, ego);
 

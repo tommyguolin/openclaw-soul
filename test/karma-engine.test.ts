@@ -216,6 +216,34 @@ test("ThoughtService shadow glue records the executed action without changing th
   }
 });
 
+test("ThoughtService never manufactures a post-hoc adaptive decision after generation", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-karma-adaptive-service-"));
+  try {
+    const egoPath = path.join(directory, "ego.json");
+    const service = new ThoughtService({ storePath: egoPath, karmaMode: "adaptive" });
+    const opportunity = {
+      type: "help-offer", trigger: "opportunity", source: "user-interaction",
+      triggerDetail: "Offer direct help", priority: 72, relatedNeeds: ["connection"],
+      motivation: "Help", suggestedAction: "send-message",
+    } as any;
+    const thought: Thought = {
+      id: "post-hoc-adaptive", type: "help-offer", content: "A generated action changed shape",
+      trigger: "opportunity", source: "user-interaction", triggerDetail: "help", motivation: "help",
+      targetMetrics: [], priority: 72, createdAt: 1, expiresAt: 2, executed: false,
+      relatedNeeds: ["connection"], actionType: "proactive-check-in",
+    };
+    const internals = service as unknown as {
+      observeKarmaSelection(opportunities: any[], selected: any, thought: Thought, ego: EgoState): Promise<void>;
+    };
+    await internals.observeKarmaSelection([opportunity], opportunity, thought, createDefaultEgoState());
+    const state = await new KarmaStore(path.join(directory, "karma-state.json")).load();
+    assert.equal(state.decisions.length, 0);
+    assert.equal(thought.actionParams?.karmaDecisionId, undefined);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("accelerated Karma simulation passes reinforcement, reversal, neutrality, persistence, and safety checks", async () => {
   const report = await runAcceleratedKarmaSimulation();
   assert.equal(report.passed, true, report.checks.filter((item) => !item.passed)
