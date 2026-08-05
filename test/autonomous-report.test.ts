@@ -702,6 +702,56 @@ test("session extraction stops at the next user turn instead of capturing a late
   }
 });
 
+test("session recovery treats a Chinese-only evidence excerpt as useful partial, not a bare failure", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-session-zh-evidence-"));
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = directory;
+  process.env.HOME = directory;
+
+  try {
+    const { __testOnlyExtractResultFromSessions } = await import(`../src/autonomous-actions.js?session-zh-evidence=${Date.now()}`);
+    const sessionsDir = path.join(directory, ".openclaw", "agents", "main", "sessions");
+    await fs.promises.mkdir(sessionsDir, { recursive: true });
+    const resultFilePath = path.join(directory, "zh-result.md");
+    // A subagent whose only remaining evidence is a Chinese-language tool
+    // result must not be collapsed into a generic failure summary: it is
+    // real partial work worth preserving.
+    const sessionLog = [
+      JSON.stringify({ type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: zh-evidence-task\n${resultFilePath}` } }),
+      JSON.stringify({ type: "tool.result", tool: "write", data: { output: `已写入 ${resultFilePath}：修复了报告写入的竞态，npm test 30/30 全部通过，验证完成。` } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: "完成。" } }),
+    ].join("\n");
+    await fs.promises.writeFile(path.join(sessionsDir, "zh-evidence.jsonl"), sessionLog, "utf8");
+
+    const task = {
+      id: "zh-evidence-task",
+      title: "中国文证据测试",
+      description: "纯中文的部分证据不应被折叠成空泛失败摘要",
+      status: "in-progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+    const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
+    // Recovered as a partial report preserving the Chinese evidence term.
+    assert.equal(typeof recovered?.result, "string");
+    assert.match(recovered?.result ?? "", /修复了/);
+    assert.match(recovered?.result ?? "", /Best analysis excerpt|partial output/i);
+    // Language-agnostic guard: it must not collapse into a bare failure summary.
+    assert.doesNotMatch(recovered?.result ?? "", /No files were changed|No confirmed final change set captured by Soul/);
+  } finally {
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("session recovery preserves tool-result evidence when there is no substantive assistant narration", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-session-tool-only-"));
   const previousUserProfile = process.env.USERPROFILE;
@@ -966,6 +1016,36 @@ test("session recovery prefers a complete report written after a prompt error", 
     const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
     assert.equal(recovered?.status, "completed");
     assert.match(recovered?.result ?? "", /Recovered after a transient prompt error/);
+
+    // Regression: even when a prompt error pre-empts a later report, real
+    // Chinese-only evidence surviving in the session must be preserved as a
+    // partial report, not collapsed into a bare generic failure summary.
+    const zhDir = directory;
+    const zhSessions = path.join(zhDir, ".openclaw", "agents", "main", "sessions");
+    const zhResultFilePath = path.join(zhDir, "zh-result.md");
+    await fs.promises.writeFile(path.join(zhSessions, "zh-prompt-error.jsonl"), [
+      JSON.stringify({ type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: zh-prompt-error-task\n${zhResultFilePath}` } }),
+      JSON.stringify({ type: "custom", customType: "openclaw:prompt-error", data: { error: "temporary timeout" } }),
+      JSON.stringify({ type: "tool.result", tool: "write", data: { output: `已写入 ${zhResultFilePath}：修复了报告写入竞态，npm test 30/30 全部通过。` } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: "完成。" } }),
+    ].join("\n"), "utf8");
+    const zhTask = {
+      id: "zh-prompt-error-task",
+      title: "Zh prompt error",
+      description: "Chinese partial evidence after a prompt error",
+      status: "in-progress",
+      createdAt: Date.now() - 1_000,
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath: zhResultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+    const zhRecovered = __testOnlyExtractResultFromSessions(zhTask, zhTask.createdAt, false);
+    assert.equal(typeof zhRecovered?.result, "string");
+    assert.match(zhRecovered?.result ?? "", /修复了/);
+    // Must be a partial report preserving evidence, not a bare failure summary.
+    assert.doesNotMatch(zhRecovered?.result ?? "", /No confirmed final change set captured by Soul/);
   } finally {
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;

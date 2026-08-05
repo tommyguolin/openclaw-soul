@@ -727,13 +727,20 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
     const caringThemes = (anchor.identitySummaryWeighted ?? [])
       .slice(0, 3)
       .map((theme) => theme.label)
-      .join(", ");
+      .join("; ");
     const reflected = anchor.reflectionCount ?? 0;
     const concernLabel = selfThemeLabel(anchor, anchor.currentConcern);
     if (concernLabel) {
+      // This candidate's text is itself user-visible: it becomes the seed of a
+      // proactive/mentor message. Keep it natural and editable rather than a
+      // system metric dump. The honesty boundary is preserved - it names the
+      // evidence-backed label and marks grounded reflections as patterns, not
+      // proof of felt experience.
       candidates.push({
         kind: "self-anchor concern",
-        content: `A recurring evidence-based concern is ${concernLabel}${caringThemes ? `, alongside ${caringThemes}` : ""}; ${reflected} accepted thought(s) have been meaningfully attributed to grounded concerns.`,
+        content: reflected > 0
+          ? `One thing keeps coming back up: ${concernLabel}${caringThemes ? `, alongside ${caringThemes}.` : "."} Our recent thoughts on this have been grounded in ${reflected} reflection(s), not guesswork - it is the thread I would guide your attention toward next.`
+          : `One thing keeps coming back up: ${concernLabel}${caringThemes ? `, alongside ${caringThemes}.` : "."} It is a pattern worth keeping in view even before it has fully crystallized.`,
         updatedAt: anchor.concernUpdatedAt ?? anchor.lastReflectionAt ?? now,
         immediate: false,
       });
