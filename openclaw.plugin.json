@@ -57,8 +57,8 @@
       },
       "karmaMode": {
         "type": "string",
-        "enum": ["off", "observe", "shadow"],
-        "description": "Motivational plasticity mode. observe records choices/outcomes; shadow also computes a counterfactual ranking without changing production behavior"
+        "enum": ["off", "observe", "shadow", "adaptive"],
+        "description": "Motivational plasticity mode. adaptive can rerank only admitted low-risk proactive choices after sufficient grounded evidence"
       },
       "llm": {
         "type": "object",

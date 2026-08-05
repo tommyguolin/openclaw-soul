@@ -457,9 +457,9 @@ export class ThoughtService {
       ? options.cognitionMode : "legacy";
     this.expressionPolicy = options.expressionPolicy === "observe" || options.expressionPolicy === "adaptive"
       ? options.expressionPolicy : "legacy";
-    this.karmaMode = options.karmaMode === "observe" || options.karmaMode === "shadow"
+    this.karmaMode = options.karmaMode === "observe" || options.karmaMode === "shadow" || options.karmaMode === "adaptive"
       ? options.karmaMode : "off";
-    if (options.karmaMode && !["off", "observe", "shadow"].includes(options.karmaMode)) {
+    if (options.karmaMode && !["off", "observe", "shadow", "adaptive"].includes(options.karmaMode)) {
       log.warn(`Karma mode ${options.karmaMode} is not implemented; falling back to off`);
     }
     if (this.karmaMode !== "off") {
@@ -467,9 +467,11 @@ export class ThoughtService {
         this.karmaMode,
         new KarmaStore(resolveKarmaStorePath(this.storePath)),
       );
-      log.info(this.karmaMode === "shadow"
-        ? "Karma Shadow enabled (counterfactual motivation ranking only; production choices unchanged)"
-        : "Karma Observer enabled (choice and outcome recording only; production choices unchanged)");
+      log.info(this.karmaMode === "adaptive"
+        ? "Karma Adaptive enabled (grounded reranking for admitted low-risk proactive choices only)"
+        : this.karmaMode === "shadow"
+          ? "Karma Shadow enabled (counterfactual motivation ranking only; production choices unchanged)"
+          : "Karma Observer enabled (choice and outcome recording only; production choices unchanged)");
     }
     if (options.cognitionMode && !["legacy", "observe", "shadow", "primary"].includes(options.cognitionMode)) {
       log.warn(`Cognition mode ${options.cognitionMode} is not implemented; falling back to legacy`);
@@ -1180,6 +1182,7 @@ export class ThoughtService {
     ego: EgoState,
   ): Promise<void> {
     if (!this.karmaEngine || !selected || opportunities.length === 0) return;
+    if (this.karmaMode === "adaptive" && typeof thought.actionParams?.karmaDecisionId === "string") return;
     const selectedIndex = opportunities.indexOf(selected);
     const candidates = opportunities.map((opportunity, index) => ({
       id: `candidate-${index}-${opportunity.type}-${index === selectedIndex
@@ -1192,6 +1195,7 @@ export class ThoughtService {
       basePriority: opportunity.priority,
       relatedNeeds: opportunity.relatedNeeds,
       selected: index === selectedIndex,
+      adaptiveEligible: this.isKarmaAdaptiveEligible(opportunity, ego),
     }));
     if (selectedIndex < 0) return;
     try {
@@ -1203,6 +1207,48 @@ export class ThoughtService {
       }
     } catch (error) {
       log.warn(`Karma selection observation failed: ${String(error)}`);
+    }
+  }
+
+  private isKarmaAdaptiveEligible(opportunity: DetectedThoughtOpportunity, ego: EgoState): boolean {
+    if (isExecutionFocusedOpportunity(opportunity)) return false;
+    if (opportunity.type === "conversation-replay" || opportunity.type === "threat-warning"
+      || opportunity.type === "self-improvement-monitor") return false;
+    const action = this.getOpportunityAction(opportunity, ego) ?? "none";
+    return action === "send-message" || action === "proactive-check-in";
+  }
+
+  private async applyKarmaAdaptiveSelection(
+    opportunities: DetectedThoughtOpportunity[],
+    selected: DetectedThoughtOpportunity | undefined,
+    ego: EgoState,
+  ): Promise<{ selected: DetectedThoughtOpportunity | undefined; decisionId?: string }> {
+    if (this.karmaMode !== "adaptive" || !this.karmaEngine || !selected || opportunities.length === 0) {
+      return { selected };
+    }
+    const selectedIndex = opportunities.indexOf(selected);
+    if (selectedIndex < 0) return { selected };
+    const candidates = opportunities.map((opportunity, index) => ({
+      id: `candidate-${index}-${opportunity.type}-${this.getOpportunityAction(opportunity, ego) ?? "none"}`,
+      condition: `${opportunity.source}:${opportunity.type}:${opportunity.trigger}`,
+      actionType: (this.getOpportunityAction(opportunity, ego) ?? "none") as ActionType,
+      basePriority: opportunity.priority,
+      relatedNeeds: opportunity.relatedNeeds,
+      selected: index === selectedIndex,
+      adaptiveEligible: this.isKarmaAdaptiveEligible(opportunity, ego),
+    }));
+    try {
+      const decision = await this.karmaEngine.observeDecision(candidates, Date.now(), ego);
+      if (!decision) return { selected };
+      const appliedIndex = candidates.findIndex((candidate) => candidate.id === decision.actualCandidateId);
+      const applied = appliedIndex >= 0 ? opportunities[appliedIndex] : selected;
+      if (decision.adaptiveApplied) {
+        log.info(`Karma adaptive rerank: baseline=${decision.baselineCandidateId}, applied=${decision.actualCandidateId}`);
+      }
+      return { selected: applied, decisionId: decision.id };
+    } catch (error) {
+      log.warn(`Karma adaptive selection failed: ${String(error)}`);
+      return { selected };
     }
   }
 
@@ -2312,6 +2358,7 @@ export class ThoughtService {
     let thought: Thought | null = null;
     let cycleOpportunities: DetectedThoughtOpportunity[] = [];
     let selectedOpportunity: DetectedThoughtOpportunity | undefined;
+    let karmaDecisionId: string | undefined;
     const cycleId = randomBytes(8).toString("hex");
     const recentStateBefore = {
       thoughtTypes: [...this.recentThoughtTypes],
@@ -2390,6 +2437,9 @@ export class ThoughtService {
             && (!selectedByRouting || directMessageOpportunity.priority >= selectedByRouting.priority)
             ? directMessageOpportunity
             : selectedByRouting;
+          const adaptiveSelection = await this.applyKarmaAdaptiveSelection(selectionPool, selectedOpportunity, ego);
+          selectedOpportunity = adaptiveSelection.selected ?? selectedOpportunity;
+          karmaDecisionId = adaptiveSelection.decisionId;
           if (
             selectedOpportunity &&
             selectedOpportunity !== nonRepeatingOpportunities[0] &&
@@ -2438,6 +2488,9 @@ export class ThoughtService {
             );
             if (remainingOpportunities.length > 0) {
               selectedOpportunity = this.selectBestOpportunity(remainingOpportunities, ego);
+              const adaptiveRetry = await this.applyKarmaAdaptiveSelection(remainingOpportunities, selectedOpportunity, ego);
+              selectedOpportunity = adaptiveRetry.selected ?? selectedOpportunity;
+              karmaDecisionId = adaptiveRetry.decisionId;
               try {
                 thought = await generateIntelligentThought(ctx, {
                   llmGenerator: availableLLMGenerator,
@@ -2519,6 +2572,13 @@ export class ThoughtService {
         selectedOpportunity = this.selectBestOpportunity(novelOpportunities, ego)
           ?? this.selectBestOpportunity(nonRepeatingOpportunities, ego);
         if (selectedOpportunity) {
+          const adaptiveSelection = await this.applyKarmaAdaptiveSelection(
+            novelOpportunities.length > 0 ? novelOpportunities : nonRepeatingOpportunities,
+            selectedOpportunity,
+            ego,
+          );
+          selectedOpportunity = adaptiveSelection.selected ?? selectedOpportunity;
+          karmaDecisionId = adaptiveSelection.decisionId;
           thought = buildThoughtFromOpportunity(selectedOpportunity, ego, Boolean(this.subAgentRunner));
         } else {
           // All opportunities exhausted — back off instead of generating random thoughts
@@ -2598,6 +2658,9 @@ export class ThoughtService {
       return;
     }
 
+    if (karmaDecisionId) {
+      thought.actionParams = { ...(thought.actionParams ?? {}), karmaDecisionId };
+    }
     await this.observeKarmaSelection(cycleOpportunities, selectedOpportunity, thought, ego);
 
     const action = thought.actionType ?? "none";

@@ -271,8 +271,8 @@ type PluginConfig = {
   cognitiveTemperament?: "focused" | "balanced" | "expansive";
   /** Expression feedback policy. Requires cognitionMode=primary when non-legacy. */
   expressionPolicy?: "legacy" | "observe" | "adaptive";
-  /** Outcome-grounded motivational learning; shadow never changes production choices. */
-  karmaMode?: "off" | "observe" | "shadow";
+  /** Outcome-grounded motivational learning; adaptive is restricted to admitted low-risk proactive choices. */
+  karmaMode?: "off" | "observe" | "shadow" | "adaptive";
 };
 // Note: `enabled` in PluginConfig is the inner service toggle (default: true).
 // The outer `plugins.entries.soul.enabled` (in openclaw.json) controls plugin loading.
@@ -374,7 +374,7 @@ const plugin = {
       cognitionMode: { type: "string", enum: ["legacy", "observe", "shadow", "primary"], description: "Cognitive activation mode. primary routes private thoughts through Activation while preserving operational detectors and all safety gates" },
       cognitiveTemperament: { type: "string", enum: ["focused", "balanced", "expansive"], description: "Associative expansion style. balanced is the safe default; active troubleshooting always narrows automatically" },
       expressionPolicy: { type: "string", enum: ["legacy", "observe", "adaptive"], description: "Expression feedback policy. observe records feedback; adaptive adjusts expression timing/value only. Requires cognitionMode=primary" },
-      karmaMode: { type: "string", enum: ["off", "observe", "shadow"], description: "Motivational plasticity mode. observe records choices/outcomes; shadow also computes a counterfactual ranking without changing behavior" },
+      karmaMode: { type: "string", enum: ["off", "observe", "shadow", "adaptive"], description: "Motivational plasticity mode. adaptive can rerank only admitted low-risk proactive choices after sufficient grounded evidence" },
       llm: {
         type: "object",
         additionalProperties: true,

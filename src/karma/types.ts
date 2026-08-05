@@ -1,6 +1,6 @@
 import type { ActionType } from "../types.js";
 
-export type KarmaMode = "off" | "observe" | "shadow";
+export type KarmaMode = "off" | "observe" | "shadow" | "adaptive";
 
 export type DriveId = "care" | "competence" | "curiosity" | "honesty" | "continuity" | "restraint";
 
@@ -33,6 +33,8 @@ export interface KarmaCandidate {
   basePriority: number;
   relatedNeeds: string[];
   selected?: boolean;
+  /** Explicit admission bit. Adaptive mode treats an omitted value as protected. */
+  adaptiveEligible?: boolean;
 }
 
 export interface MotivationContribution {
@@ -56,8 +58,12 @@ export interface KarmaDecisionRecord {
   timestamp: number;
   mode: Exclude<KarmaMode, "off">;
   actualCandidateId: string;
+  /** Choice made by the established router before Karma was consulted. */
+  baselineCandidateId?: string;
   shadowCandidateId?: string;
   changedChoice: boolean;
+  adaptiveApplied?: boolean;
+  adaptiveReason?: string;
   appraisals: KarmaAppraisal[];
 }
 

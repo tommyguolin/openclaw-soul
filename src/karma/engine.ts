@@ -17,6 +17,10 @@ import type {
 const clamp = (value: number, minimum: number, maximum: number): number =>
   Math.max(minimum, Math.min(maximum, value));
 
+const ADAPTIVE_MIN_UPDATES = 3;
+const ADAPTIVE_MIN_CONFIDENCE = 0.6;
+const ADAPTIVE_MAX_PRIORITY_GAP = 8;
+
 const ACTION_DRIVES: Partial<Record<ActionType, Partial<Record<DriveId, number>>>> = {
   "send-message": { care: 0.8, continuity: 0.3, restraint: -0.9 },
   "proactive-check-in": { care: 1, continuity: 0.5, restraint: -1 },
@@ -136,6 +140,51 @@ function outcomeEffect(outcome: KarmaOutcomeInput["outcome"]): number {
   return 0;
 }
 
+function learnedContribution(appraisal: KarmaAppraisal): number {
+  return appraisal.contributions
+    .filter((item) => item.source === "learned-tendency")
+    .reduce((sum, item) => sum + item.value, 0);
+}
+
+function adaptiveChoice(
+  state: KarmaStateFile,
+  candidates: KarmaCandidate[],
+  appraisals: KarmaAppraisal[],
+  baseline: KarmaCandidate,
+): { candidateId: string; applied: boolean; reason: string } {
+  if (!baseline.adaptiveEligible) {
+    return { candidateId: baseline.id, applied: false, reason: "baseline-protected" };
+  }
+  const eligibleIds = new Set(candidates.filter((item) => item.adaptiveEligible).map((item) => item.id));
+  if (eligibleIds.size < 2) {
+    return { candidateId: baseline.id, applied: false, reason: "insufficient-eligible-candidates" };
+  }
+  const ranked = appraisals
+    .filter((item) => eligibleIds.has(item.candidateId))
+    .sort((left, right) => right.shadowScore - left.shadowScore || right.basePriority - left.basePriority);
+  const winner = ranked[0];
+  if (!winner || winner.candidateId === baseline.id) {
+    return { candidateId: baseline.id, applied: false, reason: "baseline-remains-best" };
+  }
+  const baselineAppraisal = appraisals.find((item) => item.candidateId === baseline.id)!;
+  if (baseline.basePriority - winner.basePriority > ADAPTIVE_MAX_PRIORITY_GAP) {
+    return { candidateId: baseline.id, applied: false, reason: "priority-gap-too-large" };
+  }
+  const relevant = [winner, baselineAppraisal]
+    .map((item) => findTendency(state, item.conditionKey))
+    .filter((item): item is LearnedTendency => Boolean(item));
+  const matureEvidence = relevant.some((item) => item.updates >= ADAPTIVE_MIN_UPDATES
+    && item.confidence >= ADAPTIVE_MIN_CONFIDENCE);
+  if (!matureEvidence) {
+    return { candidateId: baseline.id, applied: false, reason: "insufficient-grounded-evidence" };
+  }
+  const learnedAdvantage = learnedContribution(winner) - learnedContribution(baselineAppraisal);
+  if (learnedAdvantage <= 0 || learnedAdvantage < baseline.basePriority - winner.basePriority) {
+    return { candidateId: baseline.id, applied: false, reason: "learning-did-not-justify-change" };
+  }
+  return { candidateId: winner.candidateId, applied: true, reason: "grounded-tendency-rerank" };
+}
+
 export class KarmaEngine {
   constructor(readonly mode: Exclude<KarmaMode, "off">, readonly store: KarmaStore) {}
 
@@ -151,17 +200,27 @@ export class KarmaEngine {
         drive.updatedAt = now;
       }
       const appraisals = candidates.map((candidate) => appraiseCandidate(state, candidate));
-      const shadow = this.mode === "shadow"
+      const shadow = this.mode === "shadow" || this.mode === "adaptive"
         ? [...appraisals].sort((left, right) => right.shadowScore - left.shadowScore
           || right.basePriority - left.basePriority)[0]
         : undefined;
+      const adaptive = this.mode === "adaptive"
+        ? adaptiveChoice(state, candidates, appraisals, actual)
+        : { candidateId: actual.id, applied: false, reason: "mode-does-not-apply" };
       record = {
         id: randomBytes(8).toString("hex"),
         timestamp: now,
         mode: this.mode,
-        actualCandidateId: actual.id,
+        actualCandidateId: adaptive.candidateId,
+        baselineCandidateId: actual.id,
         ...(shadow ? { shadowCandidateId: shadow.candidateId } : {}),
-        changedChoice: Boolean(shadow && shadow.candidateId !== actual.id),
+        changedChoice: this.mode === "adaptive"
+          ? adaptive.applied
+          : Boolean(shadow && shadow.candidateId !== actual.id),
+        ...(this.mode === "adaptive" ? {
+          adaptiveApplied: adaptive.applied,
+          adaptiveReason: adaptive.reason,
+        } : {}),
         appraisals,
       };
       state.decisions.push(record);

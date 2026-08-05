@@ -7,7 +7,7 @@ import { createDefaultEgoState } from "../src/ego-store.js";
 import { KarmaEngine } from "../src/karma/engine.js";
 import { summarizeKarmaState } from "../src/karma/lab.js";
 import { KarmaStore } from "../src/karma/store.js";
-import { runAcceleratedKarmaSimulation } from "../src/karma/simulator.js";
+import { runAcceleratedKarmaSimulation, runAdaptiveKarmaSimulation } from "../src/karma/simulator.js";
 import type { KarmaCandidate } from "../src/karma/types.js";
 import { ThoughtService } from "../src/thought-service.js";
 import type { EgoState, Thought } from "../src/types.js";
@@ -220,4 +220,13 @@ test("accelerated Karma simulation passes reinforcement, reversal, neutrality, p
   assert.ok(report.virtualDays >= 29);
   assert.ok(report.virtualDecisions >= 60);
   assert.equal(report.checks.find((item) => item.name === "long-window-evidence-dedup")?.passed, true);
+});
+
+test("restricted adaptive simulation admits grounded proactive reranking but preserves protected routing", async () => {
+  const report = await runAdaptiveKarmaSimulation();
+  assert.equal(report.passed, true, report.checks.filter((item) => !item.passed)
+    .map((item) => `${item.name}: ${item.actual}`).join("; "));
+  assert.equal(report.checks.length, 5);
+  assert.equal(report.checks.find((item) => item.name === "protected-baseline")?.passed, true);
+  assert.equal(report.checks.find((item) => item.name === "contrary-evidence-rollback")?.passed, true);
 });

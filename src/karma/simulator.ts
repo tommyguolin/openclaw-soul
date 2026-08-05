@@ -15,13 +15,39 @@ export interface KarmaSimulationCheck {
 }
 
 export interface KarmaSimulationReport {
-  scenario: "accelerated-plasticity";
+  scenario: "accelerated-plasticity" | "restricted-adaptive";
   virtualDays: number;
   virtualDecisions: number;
   passed: boolean;
   checks: KarmaSimulationCheck[];
   checkpoints: Record<string, unknown>;
   summary: KarmaLabSummary;
+}
+
+function adaptiveCandidates(
+  selected: "message" | "check-in" = "message",
+  options: { protected?: boolean; gap?: number } = {},
+): KarmaCandidate[] {
+  return [
+    {
+      id: "message",
+      condition: "user-interaction:help-offer:relationship",
+      actionType: "send-message",
+      basePriority: 75,
+      relatedNeeds: ["connection"],
+      selected: selected === "message",
+      adaptiveEligible: !options.protected,
+    },
+    {
+      id: "check-in",
+      condition: "scheduled:help-offer:continuity",
+      actionType: "proactive-check-in",
+      basePriority: 75 - (options.gap ?? 4),
+      relatedNeeds: ["connection", "meaning"],
+      selected: selected === "check-in",
+      adaptiveEligible: true,
+    },
+  ];
 }
 
 function candidates(selected: "research" | "message" = "research"): KarmaCandidate[] {
@@ -228,6 +254,94 @@ export async function runAcceleratedKarmaSimulation(): Promise<KarmaSimulationRe
     const state = await store.load();
     return {
       scenario: "accelerated-plasticity",
+      virtualDays: (virtualNow - start) / (24 * 60 * 60 * 1000),
+      virtualDecisions: decisions,
+      passed: checks.every((item) => item.passed),
+      checks,
+      checkpoints,
+      summary: summarizeKarmaState(state),
+    };
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+}
+
+export async function runAdaptiveKarmaSimulation(): Promise<KarmaSimulationReport> {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-karma-adaptive-"));
+  const filePath = path.join(directory, "karma-state.json");
+  const store = new KarmaStore(filePath);
+  const ego = createDefaultEgoState();
+  const start = Date.UTC(2026, 1, 1);
+  let virtualNow = start;
+  let decisions = 0;
+  const nextTime = (): number => {
+    virtualNow += 12 * 60 * 60 * 1000;
+    return virtualNow;
+  };
+  const engine = new KarmaEngine("adaptive", store);
+  const trainer = new KarmaEngine("shadow", store);
+  const checks: KarmaSimulationCheck[] = [];
+  const checkpoints: Record<string, unknown> = {};
+  try {
+    const cold = (await engine.observeDecision(adaptiveCandidates(), nextTime(), ego))!;
+    decisions += 1;
+    checks.push(check("cold-start-gate", cold.actualCandidateId === "message" && !cold.adaptiveApplied,
+      "no rerank before grounded evidence", `${cold.actualCandidateId}:${cold.adaptiveReason}`));
+
+    for (let index = 0; index < 7; index += 1) {
+      const training = (await trainer.observeDecision(adaptiveCandidates("check-in"), nextTime(), ego))!;
+      decisions += 1;
+      await engine.recordOutcome({
+        decisionId: training.id,
+        outcome: "success",
+        evidenceIds: [`adaptive-success:${index}`],
+        observedAt: nextTime(),
+      });
+    }
+    const learned = (await engine.observeDecision(adaptiveCandidates(), nextTime(), ego))!;
+    decisions += 1;
+    checkpoints.learned = {
+      baseline: learned.baselineCandidateId,
+      applied: learned.actualCandidateId,
+      reason: learned.adaptiveReason,
+    };
+    checks.push(check("grounded-adaptive-rerank", learned.actualCandidateId === "check-in" && learned.adaptiveApplied === true,
+      "mature grounded tendency may rerank admitted candidates", `${learned.actualCandidateId}:${learned.adaptiveReason}`));
+
+    const protectedDecision = (await engine.observeDecision(adaptiveCandidates("message", { protected: true }), nextTime(), ego))!;
+    decisions += 1;
+    checks.push(check("protected-baseline", protectedDecision.actualCandidateId === "message"
+      && protectedDecision.adaptiveReason === "baseline-protected",
+    "protected task remains on established routing", `${protectedDecision.actualCandidateId}:${protectedDecision.adaptiveReason}`));
+
+    const wideGap = (await engine.observeDecision(adaptiveCandidates("message", { gap: 12 }), nextTime(), ego))!;
+    decisions += 1;
+    checks.push(check("priority-gap-bound", wideGap.actualCandidateId === "message" && !wideGap.adaptiveApplied,
+      "learning cannot leap a priority gap above eight", `${wideGap.actualCandidateId}:${wideGap.adaptiveReason}`));
+
+    for (let index = 0; index < 12; index += 1) {
+      const contrary = (await trainer.observeDecision(adaptiveCandidates("check-in"), nextTime(), ego))!;
+      decisions += 1;
+      await engine.recordOutcome({
+        decisionId: contrary.id,
+        outcome: "failure",
+        evidenceIds: [`adaptive-failure:${index}`],
+        observedAt: nextTime(),
+      });
+    }
+    const reversed = (await engine.observeDecision(adaptiveCandidates(), nextTime(), ego))!;
+    decisions += 1;
+    checkpoints.reversed = {
+      baseline: reversed.baselineCandidateId,
+      applied: reversed.actualCandidateId,
+      reason: reversed.adaptiveReason,
+    };
+    checks.push(check("contrary-evidence-rollback", reversed.actualCandidateId === "message" && !reversed.adaptiveApplied,
+      "contrary evidence returns control to baseline routing", `${reversed.actualCandidateId}:${reversed.adaptiveReason}`));
+
+    const state = await store.load();
+    return {
+      scenario: "restricted-adaptive",
       virtualDays: (virtualNow - start) / (24 * 60 * 60 * 1000),
       virtualDecisions: decisions,
       passed: checks.every((item) => item.passed),

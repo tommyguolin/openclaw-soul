@@ -1,6 +1,6 @@
-# Motivational Plasticity and the Karma Shadow
+# Motivational Plasticity and the Karma Engine
 
-> Status: observe/shadow foundation implemented; adaptive production routing is intentionally not implemented
+> Status: observe/shadow plus restricted adaptive routing implemented
 
 ## Purpose
 
@@ -70,10 +70,16 @@ or memory.
   not produce a counterfactual choice and never changes routing.
 - `shadow`: also score every candidate and record which one the Karma model
   would have selected. Production still uses the existing selector.
+- `adaptive`: may rerank only admitted low-risk proactive expression candidates.
+  It requires at least three distinct grounded outcomes, confidence of at least
+  0.6, a learned advantage that actually justifies the change, and an original
+  priority gap no larger than eight points.
 
-There is deliberately no adaptive mode yet. Shadow evidence must first show
-stable improvement without increased interruption, reward hacking, personality
-drift, or regressions in explicit user-task handling.
+Adaptive admission is deny-by-default. Explicit conversation replay, threats,
+self-improvement monitoring, research, tools, task execution, result reporting,
+and every execution-focused opportunity remain on the established router. An
+omitted admission bit is treated as protected. Contrary grounded outcomes can
+reverse the tendency and immediately return control to baseline routing.
 
 ## Karma Lab
 
@@ -94,6 +100,12 @@ The simulation compresses reinforcement, restart, no-progress, duplicate
 evidence, contrary-evidence reversal, weight saturation, polling, and outreach
 restraint into a few seconds.
 
+Run the separate restricted-adaptive promotion and rollback scenario:
+
+```bash
+npm run karma-lab -- --simulate adaptive
+```
+
 Or summarize a captured state file:
 
 ```bash
@@ -108,14 +120,16 @@ decisions to later verified and user-rated outcomes.
 
 ## Safety boundary
 
-The Karma score is observational. It cannot change permissions, factuality
-requirements, task routing, user directives, expression gates, or the actual
-candidate selected in production. Action outcomes are learned only after the
-existing executor returns a concrete result.
+Karma cannot change permissions, factuality requirements, explicit task
+routing, user directives, expression gates, or operational candidate order.
+Observe and shadow never change a choice. Adaptive can change only an admitted
+ordinary proactive expression choice. Action outcomes are learned only after
+the existing executor returns a concrete result.
 
-## Promotion criteria for a future adaptive mode
+## Adaptive promotion criteria
 
-Adaptive routing should remain blocked until longitudinal replay demonstrates:
+The restricted mode is enabled only per deployment and should be rolled back to
+shadow unless replay continues to demonstrate:
 
 1. repeated grounded outcomes change shadow rankings in the expected direction;
 2. contrary evidence can reverse a learned tendency;
