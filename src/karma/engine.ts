@@ -202,13 +202,15 @@ export class KarmaEngine {
           confidence: 0,
           positiveEvidenceIds: [],
           negativeEvidenceIds: [],
+          seenEvidenceIds: [],
           updates: 0,
           lastUpdatedAt: observedAt,
         };
         state.tendencies.push(tendency);
       }
-      const newEvidence = evidenceIds.filter((id) => !tendency!.positiveEvidenceIds.includes(id)
-        && !tendency!.negativeEvidenceIds.includes(id));
+      const seenEvidenceIds = tendency.seenEvidenceIds
+        ?? [...tendency.positiveEvidenceIds, ...tendency.negativeEvidenceIds];
+      const newEvidence = evidenceIds.filter((id) => !seenEvidenceIds.includes(id));
       if (newEvidence.length === 0) return;
       const drivePlasticity = state.drives
         .filter((drive) => (ACTION_DRIVES[appraisal.actionType]?.[drive.id] ?? 0) !== 0)
@@ -220,6 +222,7 @@ export class KarmaEngine {
       const target = effect > 0 ? tendency.positiveEvidenceIds : tendency.negativeEvidenceIds;
       target.push(...newEvidence);
       if (target.length > 20) target.splice(0, target.length - 20);
+      tendency.seenEvidenceIds = [...new Set([...seenEvidenceIds, ...newEvidence])].slice(-200);
     }, observedAt);
     return event;
   }

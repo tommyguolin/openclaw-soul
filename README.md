@@ -476,6 +476,13 @@ changing production routing. Inspect the accumulated experiment state with:
 npm run karma-lab
 ```
 
+Run the accelerated virtual-time scenario instead of waiting for production
+observations:
+
+```bash
+npm run karma-lab -- --simulate
+```
+
 The Karma layer learns only from distinct success/failure evidence. No-progress,
 unknown, and duplicate observations remain neutral, and contrary evidence can
 reverse a tendency. See [the motivational plasticity design](docs/motivational-plasticity.md).

@@ -1,6 +1,7 @@
 import path from "node:path";
 import { resolveEgoStorePath } from "./ego-store.js";
 import { summarizeKarmaState } from "./karma/lab.js";
+import { runAcceleratedKarmaSimulation } from "./karma/simulator.js";
 import { KarmaStore, resolveKarmaStorePath } from "./karma/store.js";
 
 function argument(name: string): string | undefined {
@@ -9,6 +10,12 @@ function argument(name: string): string | undefined {
 }
 
 async function main(): Promise<void> {
+  if (process.argv.includes("--simulate")) {
+    const report = await runAcceleratedKarmaSimulation();
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    if (!report.passed) process.exitCode = 1;
+    return;
+  }
   const explicit = argument("--store");
   const filePath = explicit ? path.resolve(explicit) : resolveKarmaStorePath(resolveEgoStorePath());
   const state = await new KarmaStore(filePath).load();

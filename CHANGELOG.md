@@ -5,7 +5,7 @@
 - **Make proactive help value-triggered instead of quota-triggered**: A two-hour timer now opens an eligibility review rather than imposing a daily minimum. Ordinary scheduled help must add information and can be suppressed as repetition; new task evidence or grounded findings remain immediate. Repeated no-reply windows stay neutral about content while gradually reducing interruption frequency.
 ### Changes
 
-- **Add outcome-grounded motivational shadowing**: `karmaMode=observe` records actual opportunity choices and executor outcomes, while `karmaMode=shadow` also persists bounded counterfactual rankings. Distinct success/failure evidence forms reversible tendencies; no-progress, unknown, duplicate, and unsupported observations remain neutral. Production routing and every existing safety gate are unchanged.
+- **Add outcome-grounded motivational shadowing**: `karmaMode=observe` records actual opportunity choices and executor outcomes, while `karmaMode=shadow` also persists bounded counterfactual rankings. Distinct success/failure evidence forms reversible tendencies; no-progress, unknown, duplicate, and unsupported observations remain neutral. `karma-lab --simulate` compresses about a month of reinforcement, reversal, restart, restraint, and saturation checks into seconds. Production routing and every existing safety gate are unchanged.
 - **Fix production-scale cognitive emergence**: Durable concerns reactivated by multiple independent mechanisms can now form an endogenous workspace at the real 30-minute cadence. Cycle journals include selection thresholds, top candidates, mechanisms, and rejection reasons for diagnosis.
 - **Turn detected rumination into a strategy change**: Thought Episodes persist cognitive moves and stagnation. Rephrased conclusions without new evidence are rejected, and the next emergence must research, test a counterexample, design an experiment, prioritize, release the concern, or remain silent.
 - **Strengthen mentor-style guidance**: Goal/project outreach must identify the consequential tradeoff, recommend one direction, name a concrete checkpoint, separate fact from inference, and state what evidence would change the recommendation.
@@ -39,6 +39,7 @@
 
 ### Fixes
 
+- **Keep old Karma evidence deduplicated after display pruning**: Tendencies retain a separate bounded seen-evidence window, so trimming readable positive/negative excerpts cannot let an older outcome reinforce the same tendency again.
 - **Rotate proactive help topics without lowering frequency**: Recently delivered project, commit, and technical topics rest for six hours when another grounded help candidate is available. The daily scheduler still has no count ceiling, and genuinely new evidence can surface immediately.
 - **Keep one complete memory per proactive delivery**: Long proactive messages no longer leave both a 300-character hook copy and a full executor copy in Ego. Startup also merges existing historical pairs so similarity and feedback logic see the real delivery count.
 - **Never label partial autonomous work as completed**: `partial` and `blocked` reports now remain failed/incomplete, completed-looking skeletons wait for meaningful report content, and legacy misclassified tasks are repaired only after a newer final result file has had a chance to replace them.

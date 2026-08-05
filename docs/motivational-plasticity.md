@@ -54,6 +54,9 @@ failed outcomes with new evidence can update it.
 - Failure moves the weight downward and can reverse prior learning.
 - No-progress and unknown outcomes remain visible but neutral.
 - Reusing an evidence ID cannot reinforce a tendency twice.
+- Evidence deduplication uses a larger bounded window than the short readable
+  positive/negative evidence excerpts, so display pruning cannot re-enable an
+  old reinforcement event.
 - Weights, confidence, history sizes, and score effects are bounded.
 
 This state lives in `~/.openclaw/soul/karma-state.json`, separately from the Ego
@@ -79,6 +82,17 @@ Inspect the default shadow state without changing it:
 ```bash
 npm run karma-lab
 ```
+
+Run the built-in accelerated virtual-time plasticity scenario without touching
+the live Ego or Karma state:
+
+```bash
+npm run karma-lab -- --simulate
+```
+
+The simulation compresses reinforcement, restart, no-progress, duplicate
+evidence, contrary-evidence reversal, weight saturation, polling, and outreach
+restraint into a few seconds.
 
 Or summarize a captured state file:
 

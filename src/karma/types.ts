@@ -20,6 +20,8 @@ export interface LearnedTendency {
   confidence: number;
   positiveEvidenceIds: string[];
   negativeEvidenceIds: string[];
+  /** Larger deduplication window, separate from the small human-readable evidence excerpts. */
+  seenEvidenceIds?: string[];
   updates: number;
   lastUpdatedAt: number;
 }
