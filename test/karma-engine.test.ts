@@ -349,6 +349,34 @@ test("model-only search is neutral for Karma while grounded web results may rein
   }
 });
 
+test("legacy delivery-only outreach evidence cannot satisfy adaptive maturity", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-karma-legacy-outreach-"));
+  try {
+    const store = new KarmaStore(path.join(directory, "karma-state.json"));
+    const ego = createDefaultEgoState();
+    const trainer = new KarmaEngine("shadow", store);
+    const items: KarmaCandidate[] = [
+      { id: "message", condition: "direct", actionType: "send-message", basePriority: 75,
+        relatedNeeds: ["connection"], adaptiveEligible: true },
+      { id: "check-in", condition: "scheduled", actionType: "proactive-check-in", basePriority: 71,
+        relatedNeeds: ["connection"], adaptiveEligible: true, selected: true },
+    ];
+    for (let index = 0; index < 7; index += 1) {
+      const decision = await trainer.observeDecision(items, 100 + index, ego);
+      await trainer.recordOutcome({
+        decisionId: decision!.id, outcome: "success", evidenceIds: [`action-result:legacy-${index}`],
+      });
+    }
+    const candidateItems = items.map((item) => ({ ...item, selected: item.id === "message" }));
+    const decision = await new KarmaEngine("adaptive", store).observeDecision(candidateItems, 200, ego);
+    assert.equal(decision?.actualCandidateId, "message");
+    assert.equal(decision?.adaptiveApplied, false);
+    assert.equal(decision?.adaptiveReason, "insufficient-grounded-evidence");
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("OpenClaw empty-response sentinel is rejected without matching ordinary prose", () => {
   assert.equal(isLLMErrorContent("No response from OpenClaw."), true);
   assert.equal(isLLMErrorContent("No response from the model"), true);

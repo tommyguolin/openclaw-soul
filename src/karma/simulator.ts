@@ -317,7 +317,7 @@ export async function runAdaptiveKarmaSimulation(): Promise<KarmaSimulationRepor
       await engine.recordOutcome({
         decisionId: training.id,
         outcome: "success",
-        evidenceIds: [`adaptive-success:${index}`],
+        evidenceIds: [`expression-feedback:adaptive-success:${index}`],
         observedAt: nextTime(),
       });
     }
@@ -348,7 +348,7 @@ export async function runAdaptiveKarmaSimulation(): Promise<KarmaSimulationRepor
       await engine.recordOutcome({
         decisionId: contrary.id,
         outcome: "failure",
-        evidenceIds: [`adaptive-failure:${index}`],
+        evidenceIds: [`expression-feedback:adaptive-failure:${index}`],
         observedAt: nextTime(),
       });
     }

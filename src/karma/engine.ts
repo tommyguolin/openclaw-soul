@@ -184,6 +184,15 @@ function learnedContribution(appraisal: KarmaAppraisal): number {
     .reduce((sum, item) => sum + item.value, 0);
 }
 
+function groundedAdaptiveUpdates(tendency: LearnedTendency): number {
+  if (tendency.actionType !== "send-message" && tendency.actionType !== "proactive-check-in") {
+    return tendency.updates;
+  }
+  return [...tendency.positiveEvidenceIds, ...tendency.negativeEvidenceIds]
+    .filter((id) => id.startsWith("expression-feedback:"))
+    .length;
+}
+
 function adaptiveChoice(
   state: KarmaStateFile,
   candidates: KarmaCandidate[],
@@ -211,7 +220,7 @@ function adaptiveChoice(
   const relevant = [winner, baselineAppraisal]
     .map((item) => findTendency(state, item.conditionKey))
     .filter((item): item is LearnedTendency => Boolean(item));
-  const matureEvidence = relevant.some((item) => item.updates >= ADAPTIVE_MIN_UPDATES
+  const matureEvidence = relevant.some((item) => groundedAdaptiveUpdates(item) >= ADAPTIVE_MIN_UPDATES
     && item.confidence >= ADAPTIVE_MIN_CONFIDENCE);
   if (!matureEvidence) {
     return { candidateId: baseline.id, applied: false, reason: "insufficient-grounded-evidence" };
