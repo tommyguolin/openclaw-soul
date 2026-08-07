@@ -171,6 +171,32 @@ test("Karma Lab reports disagreement and outcome coverage without mutating state
   }
 });
 
+test("action routing transitions remain auditable without creating false outcome credit", async () => {
+  const { directory, engine, store, ego } = await fixture("shadow");
+  try {
+    const decision = await engine.observeDecision(candidates("research"), 15_000, ego);
+    const transition = await engine.recordActionTransition({
+      decisionId: decision!.id,
+      plannedAction: "search-web",
+      actualAction: "analyze-problem",
+      kind: "semantic-reroute",
+      evidenceIds: ["thought:routing"],
+      observedAt: 15_001,
+    });
+    assert.equal(transition?.plannedAction, "search-web");
+    assert.equal(transition?.actualAction, "analyze-problem");
+    const state = await store.load();
+    assert.equal(state.actionTransitions.length, 1);
+    assert.equal(state.experiences.length, 0);
+    assert.equal(state.tendencies.length, 0);
+    const summary = summarizeKarmaState(state);
+    assert.equal(summary.actionTransitions, 1);
+    assert.equal(summary.capabilityChanges, 0);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("ThoughtService shadow glue records the executed action without changing the selected opportunity", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-karma-service-"));
   try {

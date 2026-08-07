@@ -17,7 +17,7 @@ export function createEmptyKarmaState(now = Date.now()): KarmaStateFile {
     updatedAt: now,
     evidenceIds: [],
   }));
-  return { version: 1, updatedAt: now, drives, tendencies: [], decisions: [], experiences: [] };
+  return { version: 1, updatedAt: now, drives, tendencies: [], decisions: [], actionTransitions: [], experiences: [] };
 }
 
 function validState(value: Partial<KarmaStateFile>): value is KarmaStateFile {
@@ -36,7 +36,10 @@ export class KarmaStore {
   async load(now = Date.now()): Promise<KarmaStateFile> {
     try {
       const parsed = JSON.parse(await fs.promises.readFile(this.filePath, "utf8")) as Partial<KarmaStateFile>;
-      if (validState(parsed)) return parsed;
+      if (validState(parsed)) return {
+        ...parsed,
+        actionTransitions: Array.isArray(parsed.actionTransitions) ? parsed.actionTransitions : [],
+      };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         const corrupt = `${this.filePath}.corrupt-${now}`;
@@ -54,6 +57,7 @@ export class KarmaStore {
       result.version = 1;
       result.updatedAt = now;
       result.decisions = result.decisions.slice(-500);
+      result.actionTransitions = result.actionTransitions.slice(-500);
       result.experiences = result.experiences.slice(-500);
       result.tendencies = result.tendencies
         .sort((left, right) => right.lastUpdatedAt - left.lastUpdatedAt)

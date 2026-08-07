@@ -67,6 +67,18 @@ export interface KarmaDecisionRecord {
   appraisals: KarmaAppraisal[];
 }
 
+export type KarmaActionTransitionKind = "semantic-reroute" | "capability-change";
+
+export interface KarmaActionTransition {
+  id: string;
+  decisionId: string;
+  plannedAction: ActionType;
+  actualAction: ActionType;
+  kind: KarmaActionTransitionKind;
+  evidenceIds: string[];
+  observedAt: number;
+}
+
 export type ExperienceOutcome = "success" | "failure" | "no-progress" | "unknown";
 
 export interface ExperienceEvent {
@@ -86,7 +98,17 @@ export interface KarmaStateFile {
   drives: DriveState[];
   tendencies: LearnedTendency[];
   decisions: KarmaDecisionRecord[];
+  actionTransitions: KarmaActionTransition[];
   experiences: ExperienceEvent[];
+}
+
+export interface KarmaActionTransitionInput {
+  decisionId: string;
+  plannedAction: ActionType;
+  actualAction: ActionType;
+  kind: KarmaActionTransitionKind;
+  evidenceIds: string[];
+  observedAt?: number;
 }
 
 export interface KarmaOutcomeInput {

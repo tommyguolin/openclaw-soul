@@ -11,7 +11,7 @@ import { createSoulLogger } from "./logger.js";
 import { IntentionStore, resolveIntentionStorePath } from "./intention/store.js";
 import { WorkHandoffStore, resolveWorkHandoffStorePath } from "./handoff/store.js";
 import { invokeGatewayTool, fireAgentTask, isWriteTool } from "./gateway-client.js";
-import { isGoodTimeForMessage } from "./action-executor.js";
+import { ensureProactiveMessageDepth, isGoodTimeForMessage } from "./action-executor.js";
 import type { LLMGenerator } from "./soul-llm.js";
 import type { Thought, EgoState, ActionResult, MetricDelta, AutonomousTask, TaskStep, TaskStatus, ActionType } from "./types.js";
 import type { MessageSender } from "./soul-actions.js";
@@ -1912,16 +1912,16 @@ export async function executeReportFindings(
     : `At least one task below is NOT_COMPLETED. Frame it honestly as a diagnosis or progress update.
 - Do not claim that a NOT_COMPLETED task is done.
 - Clearly distinguish completed changes from partial work, failures, and remaining next steps.`;
-  const prompt = `You are a proactive AI. You autonomously investigated something and want to share findings with the user. ${reportLangInstruction}
+  const prompt = `You are the same capable AI assistant used in the main conversation. You autonomously investigated something and now need to give the user the complete result. ${reportLangInstruction}
 
 **What you investigated**:
 ${taskSummaries}
 
-Write a useful progress report in the user's language, not a tiny notification. Use 1 short opening sentence plus 2-5 compact bullets when that is clearer. Rules:
+Write a complete user-facing report with the same depth and specificity as a strong answer in the main conversation. Use sections, bullets, or prose according to the material; there is no sentence, word, character, or formatting limit. Rules:
 - ${reportFramingInstruction}
 - Start by mentioning WHAT you investigated and WHY.
 - Then share the CONCRETE finding: actual error messages, root causes, or actionable insights
-- If you investigated multiple things, pick the ONE most interesting finding — do NOT list them all
+- Cover every decision-changing finding, while omitting only redundant implementation noise
 - Sound natural, like a knowledgeable friend sharing something useful they discovered
 - Avoid vague self-narration; focus on the concrete code, behavior, files, and verification
 - Mention plugin/module names only when they clarify what changed
@@ -1945,6 +1945,19 @@ Output ONLY the message, nothing else.`;
       .trim();
     if (allReportedTasksCompleted) {
       message = normalizeCompletedReportOpening(message, ego.userLanguage ?? undefined);
+    }
+    if (taskSummaries.length >= 900) {
+      const depthAdjusted = await ensureProactiveMessageDepth(
+        message,
+        { ...thought, actionType: "report-findings" },
+        ego,
+        options.llmGenerator,
+      );
+      if (!depthAdjusted) {
+        log.warn("Report-findings composition remained incomplete after depth review");
+        return { result: { type: "report-findings", success: false, error: "report-incomplete-after-review" }, metricsChanged: [] };
+      }
+      message = depthAdjusted;
     }
   } catch (err) {
     // Raw reports are internal protocol, not a safe localization fallback.
@@ -2016,7 +2029,10 @@ Output ONLY the message, nothing else.`;
   });
 
   return {
-    result: { type: "report-findings", success: true, result: `Reported ${reportableTasks.length} tasks` },
+    result: {
+      type: "report-findings", success: true, result: message,
+      data: { delivered: true },
+    },
     metricsChanged: [
       { need: "connection", delta: 10, reason: "proactively shared useful findings" },
       { need: "meaning", delta: 8, reason: "delivered value to user" },

@@ -5,6 +5,8 @@ import type {
   DriveId,
   ExperienceEvent,
   KarmaAppraisal,
+  KarmaActionTransition,
+  KarmaActionTransitionInput,
   KarmaCandidate,
   KarmaDecisionRecord,
   KarmaMode,
@@ -299,5 +301,24 @@ export class KarmaEngine {
       tendency.seenEvidenceIds = [...new Set([...seenEvidenceIds, ...newEvidence])].slice(-200);
     }, observedAt);
     return event;
+  }
+
+  async recordActionTransition(input: KarmaActionTransitionInput): Promise<KarmaActionTransition | undefined> {
+    let transition: KarmaActionTransition | undefined;
+    const observedAt = input.observedAt ?? Date.now();
+    await this.store.update((state) => {
+      if (!state.decisions.some((item) => item.id === input.decisionId)) return;
+      transition = {
+        id: randomBytes(8).toString("hex"),
+        decisionId: input.decisionId,
+        plannedAction: input.plannedAction,
+        actualAction: input.actualAction,
+        kind: input.kind,
+        evidenceIds: [...new Set(input.evidenceIds.filter(Boolean))].slice(0, 12),
+        observedAt,
+      };
+      state.actionTransitions.push(transition);
+    }, observedAt);
+    return transition;
   }
 }

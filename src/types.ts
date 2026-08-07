@@ -518,6 +518,8 @@ export interface EgoState {
   coreIdentity: string;
   establishedRoutines: string[];
   behaviorLog: BehaviorEntry[];
+  /** Durable per-message replay progress so restarts cannot reset retry limits. */
+  conversationReplayState?: Record<string, ConversationReplayEntry>;
   pendingShareMessage: string | null;
   proactiveChannel: string | null;
   proactiveTarget: string | null;
@@ -564,7 +566,10 @@ export interface ActionResult {
   success: boolean;
   result?: string;
   error?: string;
-  data?: Record<string, unknown>;
+  data?: Record<string, unknown> & {
+    /** True only after a user-visible message has been accepted by the channel sender. */
+    delivered?: boolean;
+  };
 }
 
 export interface AwakeningEvent {
@@ -637,6 +642,18 @@ export interface BehaviorEntry {
   timestamp: number;
   /** When the outcome was resolved */
   resolvedAt?: number;
+}
+
+export interface ConversationReplayEntry {
+  sourceTimestamp: number;
+  researchAttempts: number;
+  deliveryAttempts: number;
+  lastResearchAt?: number;
+  lastDeliveryAt?: number;
+  lastOutcome?: string;
+  nextEligibleAt?: number;
+  closedAt?: number;
+  exhaustedAt?: number;
 }
 
 export interface ActionSuccessRate {

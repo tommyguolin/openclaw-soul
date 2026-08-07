@@ -49,6 +49,59 @@ function currentConversationMemories(ego: EgoState, limit = 8): SoulMemory[] {
   return interactions.filter((memory) => memory.timestamp >= cutoff).slice(-limit);
 }
 
+const REPLAY_ANSWER_TAG_PREFIX = "conversation-replay-answer:";
+const GENERIC_CONVERSATION_TAGS = new Set([
+  "conversation", "inbound", "outbound", "proactive", "question", "execution-directive",
+]);
+
+function meaningfulConversationTags(memory: SoulMemory): Set<string> {
+  return new Set(memory.tags.filter((tag) =>
+    !GENERIC_CONVERSATION_TAGS.has(tag)
+    && !tag.startsWith("conversation-replay-"),
+  ));
+}
+
+function hasSubstantiveOutboundAnswerAfter(ego: EgoState, question: SoulMemory): boolean {
+  const questionTags = meaningfulConversationTags(question);
+  return ego.memories.some((memory) => {
+    if (memory.type !== "interaction" || !memory.tags.includes("outbound")) return false;
+    if (memory.timestamp <= question.timestamp) return false;
+    if (memory.tags.includes(`${REPLAY_ANSWER_TAG_PREFIX}${question.id}`)) return true;
+
+    const contentLength = memory.content.trim().length;
+    const elapsed = memory.timestamp - question.timestamp;
+    if (elapsed <= 30 * 60 * 1000 && contentLength >= 12) return true;
+    if (contentLength < 80 || questionTags.size === 0) return false;
+    return [...meaningfulConversationTags(memory)].some((tag) => questionTags.has(tag));
+  });
+}
+
+function findReplayResearchAfter(ego: EgoState, question: SoulMemory): SoulMemory | undefined {
+  const query = question.content.replace(/\s+/g, " ").trim().slice(0, 50).toLowerCase();
+  const signature = query.slice(0, Math.min(24, query.length));
+  if (!signature) return undefined;
+  return ego.memories.find((memory) => {
+    if (memory.type !== "learning" || memory.timestamp <= question.timestamp) return false;
+    if (!memory.tags.some((tag) => tag === "search" || tag === "web-search" || tag === "llm-fallback")) return false;
+    const haystack = `${memory.content} ${memory.tags.join(" ")}`.replace(/\s+/g, " ").toLowerCase();
+    return haystack.includes(signature);
+  });
+}
+
+function hasLearningAttemptAfter(ego: EgoState, text: string, timestamp: number): boolean {
+  const normalized = text.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!normalized) return false;
+  const signatures = [
+    normalized.slice(0, Math.min(24, normalized.length)),
+    ...normalized.split(/\s+/).filter((word) => word.length >= 4).slice(0, 4),
+  ].filter((value, index, values) => value && values.indexOf(value) === index);
+  return ego.memories.some((memory) => {
+    if (memory.type !== "learning" || memory.timestamp <= timestamp) return false;
+    const haystack = `${memory.content} ${memory.tags.join(" ")}`.replace(/\s+/g, " ").toLowerCase();
+    return signatures.some((signature) => haystack.includes(signature));
+  });
+}
+
 export type LLMThoughtGenerator = (prompt: string) => Promise<string>;
 
 export interface IntelligentThoughtOptions {
@@ -1367,7 +1420,8 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
   const directiveMemories = recentInteractions.filter((m) =>
     m.tags.includes("inbound") &&
     m.timestamp >= executionReplayCutoff &&
-    (m.semanticSignals?.includes("execution-directive") || isExecutionDirective(m.content)) &&
+    (m.semanticSignals?.includes("execution-directive")
+      || (!m.semanticSignals?.includes("question") && isExecutionDirective(m.content))) &&
     !isForwardedTaskReport(m.content) &&
     !hasHandledDirectiveAfter(ego, m.timestamp) &&
     !hasLocalEvidenceMissingResultAfter(ego, m.content, m.timestamp) &&
@@ -1433,11 +1487,16 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
     && !newestInbound.semanticSignals?.includes("closure")
     && !matchesAnyTopic(newestInbound.content, topicFocus.deprioritized)
     && !isForwardedTaskReport(newestInbound.content)
+    && !hasSubstantiveOutboundAnswerAfter(ego, newestInbound)
     ? [newestInbound]
     : [];
 
   for (const qMem of questionMemories.slice(0, 2)) {
     const content = qMem.content.slice(0, 80);
+    const replayState = ego.conversationReplayState?.[qMem.id];
+    if (replayState?.closedAt || replayState?.exhaustedAt) continue;
+    if ((replayState?.nextEligibleAt ?? 0) > now) continue;
+    const replayResearch = findReplayResearchAfter(ego, qMem);
     const hasRelatedKnowledge = qMem.tags.some((tag) =>
       ego.memories.some(
         (m) =>
@@ -1445,7 +1504,7 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
           m.tags.some((t) => t === tag) &&
           m.timestamp > qMem.timestamp,
       ),
-    );
+    ) || Boolean(replayResearch) || (replayState?.researchAttempts ?? 0) > 0;
 
     if (hasRelatedKnowledge) {
       opportunities.push({
@@ -1457,6 +1516,12 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
         relatedNeeds: ["connection", "meaning"],
         motivation: `User asked about "${content}" — I've learned something since then, should share`,
         suggestedAction: "send-message",
+        actionParams: {
+          conversationReplayMemoryId: qMem.id,
+          conversationReplaySourceTimestamp: qMem.timestamp,
+          conversationReplayQuestion: qMem.content.slice(0, 500),
+          ...(replayResearch ? { conversationReplayResearch: replayResearch.content.slice(0, 1200) } : {}),
+        },
       });
     } else {
       if (isLocalProjectEvidenceQuestion(content)) {
@@ -1492,7 +1557,11 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
           relatedNeeds: ["connection", "meaning"],
           motivation: `User asked about "${content}" — I should search for the answer`,
           suggestedAction: "search-web",
-          actionParams: { query: content.slice(0, 50) },
+          actionParams: {
+            query: content.slice(0, 50),
+            conversationReplayMemoryId: qMem.id,
+            conversationReplaySourceTimestamp: qMem.timestamp,
+          },
         });
       }
     }
@@ -1535,6 +1604,9 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
   // Find conversations about technical topics where Soul has new knowledge
   // =====================================================
   const substantiveInteractions = recentInteractions.filter((m) => {
+    if (!m.tags.includes("inbound")) return false;
+    if (m.semanticSignals?.includes("question") && hasSubstantiveOutboundAnswerAfter(ego, m)) return false;
+    if (m.semanticSignals?.includes("execution-directive") && hasHandledDirectiveAfter(ego, m.timestamp)) return false;
     const meaningfulTags = m.tags.filter(
       (t) => t !== "conversation" && t !== "inbound" && t !== "outbound",
     );
@@ -1605,7 +1677,7 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
         m.tags.some((t) =>
           topic.toLowerCase().split(/\s+/).some((word) => t.includes(word) && word.length > 2),
         ),
-    );
+    ) || hasLearningAttemptAfter(ego, topic, now - 24 * 60 * 60 * 1000);
 
     if (!hasRecentKnowledge) {
       const extractedTopics = extractLearningTopics(topic);
@@ -1636,13 +1708,17 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
   // =====================================================
   if (userProfile.challenges.length > 0) {
     const latestChallenge = userProfile.challenges[0];
-    // Check if Soul already searched for this recently
-    const hasRecentSearch = ego.memories.some(
-      (m) =>
-        isGroundedLearning(m) &&
-        m.timestamp > now - 6 * 60 * 60 * 1000 &&
-        latestChallenge.split(/\s+/).some((word) => m.content.toLowerCase().includes(word.toLowerCase()) && word.length > 3),
+    const challengeMemory = recentInteractions.find((memory) =>
+      memory.tags.includes("inbound")
+      && (memory.content.startsWith(latestChallenge) || latestChallenge.startsWith(memory.content.slice(0, 80))),
     );
+    const challengeState = challengeMemory ? ego.conversationReplayState?.[challengeMemory.id] : undefined;
+    // Check if Soul already searched for this recently
+    const hasRecentSearch = hasLearningAttemptAfter(
+      ego,
+      latestChallenge,
+      now - 24 * 60 * 60 * 1000,
+    ) || (challengeState?.researchAttempts ?? 0) > 0;
 
     if (!hasRecentSearch && isSearchableContent(latestChallenge) && !matchesAnyTopic(latestChallenge, topicFocus.deprioritized)) {
       const searchQuery = latestChallenge.slice(0, 50);
@@ -1655,7 +1731,13 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
         relatedNeeds: ["connection", "meaning"],
         motivation: `User faced "${searchQuery}" — searching for solutions to share proactively`,
         suggestedAction: "search-web",
-        actionParams: { query: searchQuery },
+        actionParams: {
+          query: searchQuery,
+          ...(challengeMemory ? {
+            conversationReplayMemoryId: challengeMemory.id,
+            conversationReplaySourceTimestamp: challengeMemory.timestamp,
+          } : {}),
+        },
       });
     }
   }
@@ -1667,9 +1749,12 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
   if (substantiveInteractions.length > 0) {
     const lastSubstantive = substantiveInteractions[0];
     const hoursSince = (now - lastSubstantive.timestamp) / (1000 * 60 * 60);
+    const replayState = ego.conversationReplayState?.[lastSubstantive.id];
+    const alreadyReflected = (replayState?.researchAttempts ?? 0) > 0
+      || hasLearningAttemptAfter(ego, lastSubstantive.content, lastSubstantive.timestamp);
 
     // Reflect if 1-12 hours since the conversation (wider window)
-    if (hoursSince >= 1 && hoursSince <= 12) {
+    if (hoursSince >= 1 && hoursSince <= 12 && !alreadyReflected) {
       const content = lastSubstantive.content.slice(0, 80);
       const meaningfulTags = lastSubstantive.tags.filter(
         (t) => t !== "conversation" && t !== "inbound" && t !== "outbound",
@@ -1690,6 +1775,8 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
             ? extractLearningTopics(content)
             : [topicHint.slice(0, 30)],
           reason: "replaying conversation with user",
+          conversationReplayMemoryId: lastSubstantive.id,
+          conversationReplaySourceTimestamp: lastSubstantive.timestamp,
         },
       });
     }

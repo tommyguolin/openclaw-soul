@@ -121,6 +121,7 @@ import {
 } from "./user-model.js";
 
 const log = createSoulLogger("thought-service");
+const MAX_INTERACTION_MEMORY_CHARS = 2_000;
 type LLMBudgetLane = "critical" | "action" | "thought" | "shadow";
 const ACTIVE_CONVERSATION_QUIET_MS = 2 * 60 * 1000;
 
@@ -574,6 +575,7 @@ export class ThoughtService {
     let ego = await this.removeInternalModelInteractions(store.ego);
     ego = await this.mergeDuplicateProactiveOutbounds(ego);
     ego = await this.reconcileResolvedOperationalState(ego);
+    await this.reconcileExpressionHistory();
     await this.restoreDiversityState(ego);
     await this.initializeThoughtPool(ego);
 
@@ -1222,6 +1224,16 @@ export class ThoughtService {
       || opportunity.type === "self-improvement-monitor") return false;
     const action = this.getOpportunityAction(opportunity, ego) ?? "none";
     return action === "send-message" || action === "proactive-check-in";
+  }
+
+  private karmaTransitionKind(plannedAction: ActionType, actualAction: ActionType): "semantic-reroute" | "capability-change" {
+    const capabilityTier = (action: ActionType): number => {
+      if (["invoke-tool", "run-agent-task", "observe-and-improve", "subagent-improve", "create-goal"].includes(action)) return 3;
+      if (["send-message", "proactive-check-in", "proactive-content-push", "proactive-research", "report-findings"].includes(action)) return 2;
+      if (action === "none") return 0;
+      return 1;
+    };
+    return capabilityTier(actualAction) > capabilityTier(plannedAction) ? "capability-change" : "semantic-reroute";
   }
 
   private async applyKarmaAdaptiveSelection(
@@ -2122,10 +2134,11 @@ export class ThoughtService {
     }
     if (!result) return;
     const output = typeof result.result.result === "string" ? result.result.result : "";
-    const expressed = result.result.success && Boolean(output) && !/^(?:skipped-|cooldown$)/.test(output);
+    const expressed = this.actionResultWasExpressed(result);
     if (expressionProposal) {
       await this.expressionStore?.resolve(expressionProposal.id, expressed,
-        expressed ? undefined : this.expressionWithheldReason(result));
+        expressed ? undefined : this.expressionWithheldReason(result),
+        expressed ? output : undefined);
     }
     await this.thoughtPool.markExpressionEvaluated(candidate.id, expressed);
     log.info(
@@ -2288,8 +2301,10 @@ export class ThoughtService {
         const actionResult = await this.executeThoughtAction(thought, updatedEgo);
         if (expressionProposal) {
           const sent = this.actionResultWasExpressed(actionResult);
+          const deliveredContent = typeof actionResult?.result.result === "string" ? actionResult.result.result : undefined;
           await this.expressionStore?.resolve(expressionProposal.id, sent,
-            sent ? undefined : this.expressionWithheldReason(actionResult));
+            sent ? undefined : this.expressionWithheldReason(actionResult),
+            sent ? deliveredContent : undefined);
         }
       }
       return;
@@ -2696,14 +2711,28 @@ export class ThoughtService {
     }
 
     if (karmaDecisionId) {
-      const predictedAction = selectedOpportunity
+      const plannedAction = selectedOpportunity
         ? this.getOpportunityAction(selectedOpportunity, ego) ?? "none"
         : "none";
       const executedAction = thought.actionType ?? "none";
-      if (predictedAction === executedAction) {
+      if (plannedAction === executedAction) {
         thought.actionParams = { ...(thought.actionParams ?? {}), karmaDecisionId };
       } else {
-        log.warn(`Karma outcome attribution skipped: predicted=${predictedAction}, generated=${executedAction}`);
+        const transitionKind = this.karmaTransitionKind(plannedAction, executedAction);
+        const transition = await this.karmaEngine?.recordActionTransition({
+          decisionId: karmaDecisionId,
+          plannedAction,
+          actualAction: executedAction,
+          kind: transitionKind,
+          evidenceIds: [`thought:${thought.id}`, `opportunity:${selectedOpportunity?.type ?? "none"}`],
+        });
+        thought.actionParams = {
+          ...(thought.actionParams ?? {}),
+          ...(transition ? { karmaActionTransitionId: transition.id } : {}),
+        };
+        const detail = `Karma action routing transition: planned=${plannedAction}, actual=${executedAction}, kind=${transitionKind}`;
+        if (transitionKind === "capability-change") log.warn(detail);
+        else log.info(detail);
       }
     }
     await this.observeKarmaSelection(cycleOpportunities, selectedOpportunity, thought, ego);
@@ -2793,9 +2822,20 @@ export class ThoughtService {
   private actionResultWasExpressed(
     actionResult: Awaited<ReturnType<typeof executeThoughtAction>> | undefined,
   ): boolean {
-    if (!actionResult?.result.success) return false;
-    const output = typeof actionResult.result.result === "string" ? actionResult.result.result : "";
-    return Boolean(output) && !/^(?:skipped-|cooldown$)/.test(output);
+    return actionResult?.result.success === true && actionResult.result.data?.delivered === true;
+  }
+
+  private async reconcileExpressionHistory(): Promise<void> {
+    if (!this.expressionStore || !this.expressionFeedbackStore) return;
+    const repairedProposalIds = await this.expressionStore.repairLegacyFalseSends();
+    const policy = await this.expressionFeedbackStore.recalibrate(repairedProposalIds);
+    if (repairedProposalIds.length > 0) {
+      log.info(`Repaired ${repairedProposalIds.length} legacy false-sent expression record(s)`);
+    }
+    log.info(
+      `Expression feedback recalibrated: age-multiplier=${policy.minimumAgeMultiplier.toFixed(2)}, `
+      + `value-delta=${policy.valueThresholdDelta.toFixed(3)}, interruption=${policy.interruptionCost.toFixed(2)}`,
+    );
   }
 
   private tracksUserVisibleExpression(actionType: ActionType | undefined): boolean {
@@ -2816,9 +2856,9 @@ export class ThoughtService {
     const karmaDecisionId = typeof thought.actionParams?.karmaDecisionId === "string"
       ? thought.actionParams.karmaDecisionId : undefined;
     const expressed = this.actionResultWasExpressed(actionResult);
+    const output = typeof actionResult.result.result === "string" ? actionResult.result.result : "";
     let proposalId = existingProposalId;
     if (!proposalId) {
-      const output = typeof actionResult.result.result === "string" ? actionResult.result.result : "";
       const proposal = await this.expressionStore.propose({
         sourceType: thought.actionType === "report-findings" ? "task-result" : "thought",
         sourceId: thought.id,
@@ -2837,6 +2877,7 @@ export class ThoughtService {
       proposalId,
       expressed,
       expressed ? undefined : this.expressionWithheldReason(actionResult),
+      expressed ? output : undefined,
     );
     return proposalId;
   }
@@ -3355,7 +3396,7 @@ export class ThoughtService {
       );
       const duplicateByContent = ego.memories.some((memory) =>
         memory.type === "interaction"
-        && memory.content === text.slice(0, 300)
+        && memory.content === text.slice(0, MAX_INTERACTION_MEMORY_CHARS)
         && memory.tags.includes(type)
         && Date.now() - memory.timestamp < 30_000
         && (!channel || memory.sourceChannel === channel)
@@ -3429,8 +3470,8 @@ export class ThoughtService {
         const extractedTags = this.extractInteractionTags(text);
         const tags = ["conversation", type, ...extractedTags];
 
-        // Use LLM to generate a summary if available, otherwise use truncated text
-        const content = text.slice(0, 300);
+        // Retain enough source text for later grounded proactive explanations.
+        const content = text.slice(0, MAX_INTERACTION_MEMORY_CHARS);
 
         const interactionMemory: SoulMemory = {
           id: randomBytes(8).toString("hex"),
@@ -4125,7 +4166,7 @@ If there are no new preferences, return an empty array: []`;
     await updateEgoStore(this.storePath, (ego) => {
       const candidates = ego.memories.filter((memory) =>
         memory.type === "interaction" && memory.tags.includes("inbound")
-        && (messageId ? memory.sourceMessageId === messageId : memory.content === userMessage.slice(0, 300)),
+        && (messageId ? memory.sourceMessageId === messageId : memory.content === userMessage.slice(0, MAX_INTERACTION_MEMORY_CHARS)),
       );
       const target = candidates.sort((a, b) => b.timestamp - a.timestamp)[0];
       if (target) {

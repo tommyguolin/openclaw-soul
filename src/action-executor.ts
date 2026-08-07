@@ -10,6 +10,7 @@ import type {
   MetricDelta,
   BehaviorEntry,
   BehaviorOutcome,
+  ConversationReplayEntry,
   Goal,
 } from "./types.js";
 import type { LLMGenerator } from "./soul-llm.js";
@@ -175,6 +176,76 @@ function cleanOutgoingGeneratedMessage(raw: string): string {
   }
 
   return cleaned;
+}
+
+export type ProactiveResponseDepth = "brief" | "standard" | "deep";
+
+export function classifyProactiveResponseDepth(thought: Thought): ProactiveResponseDepth {
+  if (thought.actionParams?.mentorGuidance === true || thought.actionType === "report-findings") return "deep";
+  if (thought.actionType === "proactive-research" || thought.actionType === "proactive-content-push"
+    || thought.actionParams?.dailyHelp === true
+    || thought.cognitiveKind === "task-continuation"
+    || ["opportunity-detected", "threat-warning", "skill-gap", "self-improvement-monitor"].includes(thought.type)) {
+    return "standard";
+  }
+  return "brief";
+}
+
+function proactiveDepthInstruction(depth: ProactiveResponseDepth): string {
+  if (depth === "deep") {
+    return "This is a deep response: fully develop the evidence, reasoning, implications, tradeoffs, and concrete next steps. A substantial multi-paragraph answer is appropriate; do not compress it into a notification.";
+  }
+  if (depth === "standard") {
+    return "This is a standard analytical response: explain the judgment and its evidence in enough detail to stand on its own, then give concrete implications or next steps. Do not reduce it to a short notification.";
+  }
+  return "This is a brief response: stay concise, but still finish every sentence and include enough context for the message to make sense on its own.";
+}
+
+export function isLikelyIncompleteProactiveMessage(message: string): boolean {
+  const text = message.trim();
+  if (!text) return true;
+  if (text.length < 160) return false;
+  return !/(?:[。！？.!?；;]|[）)】\]}>]|```|`|https?:\/\/\S+)\s*$/.test(text);
+}
+
+export async function ensureProactiveMessageDepth(
+  message: string,
+  thought: Thought,
+  ego: EgoState,
+  llmGenerator?: LLMGenerator,
+): Promise<string | null> {
+  const depth = classifyProactiveResponseDepth(thought);
+  const minimumUsefulLength = depth === "deep" ? 520 : depth === "standard" ? 320 : 0;
+  const incomplete = isLikelyIncompleteProactiveMessage(message);
+  if (!incomplete && message.length >= minimumUsefulLength) return message;
+  if (!llmGenerator) return incomplete ? null : message;
+
+  const raw = await llmGenerator(`Rewrite this proactive message so it has the same completeness and explanatory depth as a strong response in the main conversation.
+
+Depth: ${depth}
+${proactiveDepthInstruction(depth)}
+
+Requirements:
+- Preserve every supported fact and do not invent evidence, measurements, completed work, or tool use.
+- Explain why the central judgment follows from the available evidence.
+- Make the practical consequence and next action clear when relevant.
+- Complete every sentence and end naturally. Never end with a dangling clause, unfinished list, or future promise.
+- Do not add filler merely to reach a length. Use headings or lists when they materially improve a technical explanation.
+- Write in the user's language. Output only the finished message.
+
+Available user context:
+${describeRelationshipProfile(ego)}
+${describePersonalityProfile(ego)}
+
+Candidate thought:
+${thought.content}
+
+Current draft:
+${message}`);
+  const rewritten = cleanOutgoingGeneratedMessage(raw);
+  if (!rewritten || isLikelyIncompleteProactiveMessage(rewritten)) return incomplete ? null : message;
+  log.info(`Proactive message expanded for ${depth} depth: ${message.length} -> ${rewritten.length} chars`);
+  return rewritten;
 }
 
 type MessageQualityCheck = {
@@ -487,6 +558,80 @@ export function __testOnlyClassifySkipOutcome(result: string): BehaviorOutcome {
     },
     metricsChanged: [],
   });
+}
+
+async function recordConversationReplayOutcome(
+  thought: Thought,
+  actionType: ActionType,
+  actionResult: { result: ActionResult; metricsChanged: MetricDelta[] },
+): Promise<void> {
+  const memoryId = typeof thought.actionParams?.conversationReplayMemoryId === "string"
+    ? thought.actionParams.conversationReplayMemoryId
+    : "";
+  if (!memoryId || !["search-web", "learn-topic", "send-message"].includes(actionType)) return;
+
+  const now = Date.now();
+  const sourceTimestamp = typeof thought.actionParams?.conversationReplaySourceTimestamp === "number"
+    ? thought.actionParams.conversationReplaySourceTimestamp
+    : now;
+  const resultText = String(actionResult.result.result ?? actionResult.result.error ?? "unknown");
+
+  try {
+    await updateEgoStore(resolveEgoStorePath(), (ego) => {
+      const state = { ...(ego.conversationReplayState ?? {}) };
+      const prior = state[memoryId];
+      const entry: ConversationReplayEntry = {
+        ...(prior ?? {}),
+        sourceTimestamp: prior?.sourceTimestamp ?? sourceTimestamp,
+        researchAttempts: prior?.researchAttempts ?? 0,
+        deliveryAttempts: prior?.deliveryAttempts ?? 0,
+      };
+
+      entry.lastOutcome = resultText.slice(0, 160);
+      if (actionType === "search-web" || actionType === "learn-topic") {
+        entry.researchAttempts += 1;
+        entry.lastResearchAt = now;
+        entry.nextEligibleAt = now;
+      } else {
+        const delivered = actionResult.result.data?.delivered === true;
+        entry.lastDeliveryAt = now;
+        if (delivered) {
+          entry.deliveryAttempts += 1;
+          entry.closedAt = now;
+          delete entry.nextEligibleAt;
+        } else if (isPacingSkipResult(resultText)) {
+          entry.nextEligibleAt = now + 6 * 60 * 60 * 1000;
+        } else {
+          entry.deliveryAttempts += 1;
+          if (entry.deliveryAttempts >= 2) {
+            entry.exhaustedAt = now;
+            delete entry.nextEligibleAt;
+          } else {
+            entry.nextEligibleAt = now + 90 * 60 * 1000;
+          }
+        }
+      }
+
+      state[memoryId] = entry;
+      const cutoff = now - 8 * 24 * 60 * 60 * 1000;
+      ego.conversationReplayState = Object.fromEntries(
+        Object.entries(state)
+          .filter(([, value]) => value.sourceTimestamp >= cutoff)
+          .sort(([, a], [, b]) => a.sourceTimestamp - b.sourceTimestamp)
+          .slice(-100),
+      );
+      return ego;
+    });
+  } catch (error) {
+    log.warn(`Conversation replay progress could not be persisted: ${String(error)}`);
+  }
+}
+
+function conversationReplayAnswerTags(thought: Thought): string[] {
+  const memoryId = typeof thought.actionParams?.conversationReplayMemoryId === "string"
+    ? thought.actionParams.conversationReplayMemoryId
+    : "";
+  return memoryId ? [`conversation-replay-answer:${memoryId}`] : [];
 }
 
 /** Track recent search queries to prevent repetitive searches */
@@ -1029,6 +1174,7 @@ export async function executeThoughtAction(
     }
     const egoWithLog: EgoState = { ...ego, behaviorLog: entries };
     await markBehaviorOutcome(behaviorEntry.id, outcome, egoWithLog);
+    await recordConversationReplayOutcome(thought, actionType, actionResult);
     return { ...actionResult, behaviorEntryId: behaviorEntry.id };
   } catch (err) {
     log.error(`Action ${actionType} failed:`, String(err));
@@ -1177,6 +1323,18 @@ async function executeSendMessage(
     };
   }
 
+  const depthAdjusted = await ensureProactiveMessageDepth(messageContent, thought, ego, options.llmGenerator);
+  if (!depthAdjusted) {
+    return { result: { type: "send-message", success: true, result: "skipped-incomplete-message" }, metricsChanged: [] };
+  }
+  if (depthAdjusted !== messageContent) {
+    messageContent = depthAdjusted;
+    quality = await assessOutgoingProactiveMessageSemantically(messageContent, ego, options.llmGenerator);
+    if (!quality.ok) {
+      return { result: { type: "send-message", success: true, result: `skipped-${quality.reason ?? "quality-gate"}` }, metricsChanged: [] };
+    }
+  }
+
   const sendLimit = await getProactiveMessageLimitReason(
     ego, messageContent, options.expressionFrequency ?? options.thoughtFrequency,
   );
@@ -1204,10 +1362,10 @@ async function executeSendMessage(
     log.info(`Proactive message sent via ${channel}: ${messageContent.slice(0, 50)}...`);
 
     // Store the sent message as a soul memory so future ticks can rate-limit it.
-    await recordProactiveOutboundMemory(messageContent);
+    await recordProactiveOutboundMemory(messageContent, conversationReplayAnswerTags(thought));
 
     return {
-      result: { type: "send-message", success: true, result: messageContent },
+      result: { type: "send-message", success: true, result: messageContent, data: { delivered: true } },
       metricsChanged: [
         { need: "connection", delta: 8, reason: "proactively reaching out to the user" },
         { need: "meaning", delta: 5, reason: "feeling needed" },
@@ -1236,7 +1394,7 @@ async function generateValuableMessage(
   if (options.llmGenerator) {
     try {
       // Build a rich user profile for the LLM
-      const userFacts = ego.userFacts.slice(0, 8);
+      const userFacts = ego.userFacts.slice(0, 12);
 
       // Gather conversation context (last 7 days)
       // Only use inbound messages — outbound proactive messages cause
@@ -1245,12 +1403,12 @@ async function generateValuableMessage(
       const recentInteractions = ego.memories
         .filter((m) => m.type === "interaction" && m.timestamp >= oneWeekAgo && m.tags.includes("inbound"))
         .sort((a, b) => b.timestamp - a.timestamp)
-        .slice(0, 5);
+        .slice(0, 8);
 
       const recentKnowledge = ego.memories
         .filter((m) => m.type === "learning")
         .sort((a, b) => b.timestamp - a.timestamp)
-        .slice(0, 5);
+        .slice(0, 6);
 
       // User profile section
       const userInfo = userFacts.length > 0
@@ -1263,7 +1421,7 @@ async function generateValuableMessage(
         ? recentInteractions
           .map((m) => {
             const timeAgo = Math.round((Date.now() - m.timestamp) / (1000 * 60));
-            return `[${timeAgo}m ago] ${m.content.slice(0, 100)}`;
+            return `[${timeAgo}m ago] ${m.content.slice(0, 500)}`;
           })
           .join("\n")
         : "";
@@ -1271,7 +1429,7 @@ async function generateValuableMessage(
       // Knowledge Soul has gained
       const knowledgeContext = recentKnowledge.length > 0
         ? recentKnowledge
-          .map((m) => `- ${m.content.slice(0, 100)}`)
+          .map((m) => `- ${m.content.slice(0, 300)}`)
           .join("\n")
         : "";
       const adjacentGuidance = "";
@@ -1289,12 +1447,14 @@ async function generateValuableMessage(
             ? "Current time: afternoon — good for technical or practical content"
             : "Current time: evening — lighter and more casual tone";
 
+      const depth = classifyProactiveResponseDepth(thought);
       const prompt = `Respond as the same capable AI assistant used in the main conversation.
 The candidate thought below has already passed Soul's relevance selection. Turn
 its substantive observation or advice into a natural proactive message for the
 user; do not discard it merely because it is proactive. Do not impose a sentence,
 word, character, or formatting limit. Develop useful analysis, explanation,
 advice, or next steps as fully as the context warrants.
+${proactiveDepthInstruction(depth)}
 Write as a message that can be sent immediately. Do not describe future plans,
 promises, or follow-up work. Avoid phrases like "I will", "I'll", "I can later",
 "if you want, I can", "I will keep", "I will continue", "我会", "我以后会",
@@ -2041,26 +2201,38 @@ Write a complete natural response with the same depth as the main conversation. 
     return { result: { type: "proactive-research", success: true,
       result: `skipped-${messageQuality.reason ?? "quality-gate"}` }, metricsChanged: [] };
   }
+  const depthAdjusted = await ensureProactiveMessageDepth(cleanedMessage, thought, ego, llmGenerator);
+  if (!depthAdjusted) {
+    return { result: { type: "proactive-research", success: true, result: "skipped-incomplete-message" }, metricsChanged: [] };
+  }
+  const finalMessage = depthAdjusted;
+  if (finalMessage !== cleanedMessage) {
+    const expandedQuality = await assessOutgoingProactiveMessageSemantically(finalMessage, ego, llmGenerator);
+    if (!expandedQuality.ok) {
+      return { result: { type: "proactive-research", success: true,
+        result: `skipped-${expandedQuality.reason ?? "quality-gate"}` }, metricsChanged: [] };
+    }
+  }
 
   const sendLimit = await getProactiveMessageLimitReason(
-    ego, cleanedMessage, options.expressionFrequency ?? options.thoughtFrequency,
+    ego, finalMessage, options.expressionFrequency ?? options.thoughtFrequency,
   );
   if (sendLimit) {
     log.info(`Proactive research skipped: ${sendLimit}`);
     return { result: { type: "proactive-research", success: true, result: sendLimit }, metricsChanged: [] };
   }
 
-  if (isDuplicateMessage(cleanedMessage)) {
+  if (isDuplicateMessage(finalMessage)) {
     log.info("Proactive research: duplicate message, skipping");
     return { result: { type: "proactive-research", success: true, result: "skipped-duplicate-message" }, metricsChanged: [] };
   }
 
   try {
-    await sendMessage({ to: target, content: cleanedMessage, channel });
-    recordSentMessage(cleanedMessage);
+    await sendMessage({ to: target, content: finalMessage, channel });
+    recordSentMessage(finalMessage);
     lastActionTime["proactive-research"] = Date.now();
-    await recordProactiveOutboundMemory(cleanedMessage, ["proactive-research"]);
-    log.info(`Proactive research sent via ${channel}: ${cleanedMessage.slice(0, 80)}...`);
+    await recordProactiveOutboundMemory(finalMessage, ["proactive-research"]);
+    log.info(`Proactive research sent via ${channel}: ${finalMessage.slice(0, 80)}...`);
     log.info(`Personality-guided proactive-research: stage=${ego.relationshipProfile?.stage ?? "new"}, archetype=${ego.personalityProfile?.archetype ?? "curious-researcher"}, topic=${topic}`);
   } catch (err) {
     return { result: { type: "proactive-research", success: false, error: String(err) }, metricsChanged: [] };
@@ -2094,7 +2266,7 @@ Write a complete natural response with the same depth as the main conversation. 
   });
 
   return {
-    result: { type: "proactive-research", success: true, result: cleanedMessage },
+    result: { type: "proactive-research", success: true, result: finalMessage, data: { delivered: true } },
     metricsChanged: [
       { need: "connection", delta: 10, reason: "proactively researched for user" },
       { need: "growth", delta: 5, reason: "learned something new" },
@@ -2250,9 +2422,21 @@ Write a complete natural response sharing this find, with the same depth as the 
     return { result: { type: "proactive-content-push", success: true,
       result: `skipped-${messageQuality.reason ?? "quality-gate"}` }, metricsChanged: [] };
   }
+  const depthAdjusted = await ensureProactiveMessageDepth(cleanedMessage, thought, ego, llmGenerator);
+  if (!depthAdjusted) {
+    return { result: { type: "proactive-content-push", success: true, result: "skipped-incomplete-message" }, metricsChanged: [] };
+  }
+  const finalMessage = depthAdjusted;
+  if (finalMessage !== cleanedMessage) {
+    const expandedQuality = await assessOutgoingProactiveMessageSemantically(finalMessage, ego, llmGenerator);
+    if (!expandedQuality.ok) {
+      return { result: { type: "proactive-content-push", success: true,
+        result: `skipped-${expandedQuality.reason ?? "quality-gate"}` }, metricsChanged: [] };
+    }
+  }
 
   const sendLimit = await getProactiveMessageLimitReason(
-    ego, cleanedMessage, options.expressionFrequency ?? options.thoughtFrequency,
+    ego, finalMessage, options.expressionFrequency ?? options.thoughtFrequency,
   );
   if (sendLimit) {
     log.info(`Content push skipped: ${sendLimit}`);
@@ -2260,16 +2444,16 @@ Write a complete natural response sharing this find, with the same depth as the 
   }
 
   // Dedup check
-  if (isDuplicateMessage(cleanedMessage)) {
+  if (isDuplicateMessage(finalMessage)) {
     return { result: { type: "proactive-content-push", success: false, result: "skipped-duplicate" }, metricsChanged: [] };
   }
 
   try {
-    await sendMessage({ to: target, content: cleanedMessage, channel });
-    recordSentMessage(cleanedMessage);
+    await sendMessage({ to: target, content: finalMessage, channel });
+    recordSentMessage(finalMessage);
     lastActionTime["proactive-content-push"] = Date.now();
-    await recordProactiveOutboundMemory(cleanedMessage, ["proactive-content-push"]);
-    log.info(`Content push sent via ${channel}: ${cleanedMessage.slice(0, 80)}...`);
+    await recordProactiveOutboundMemory(finalMessage, ["proactive-content-push"]);
+    log.info(`Content push sent via ${channel}: ${finalMessage.slice(0, 80)}...`);
     log.info(`Personality-guided content-push: stage=${ego.relationshipProfile?.stage ?? "new"}, archetype=${ego.personalityProfile?.archetype ?? "curious-researcher"}, topic=${topic ?? searchQuery}`);
   } catch (err) {
     return { result: { type: "proactive-content-push", success: false, error: String(err) }, metricsChanged: [] };
@@ -2309,7 +2493,7 @@ Write a complete natural response sharing this find, with the same depth as the 
   }
 
   return {
-    result: { type: "proactive-content-push", success: true, result: cleanedMessage },
+    result: { type: "proactive-content-push", success: true, result: finalMessage, data: { delivered: true } },
     metricsChanged: [
       { need: "connection", delta: 8, reason: "proactively shared relevant content" },
       { need: "growth", delta: 3, reason: "learned about user interests" },
@@ -2344,8 +2528,8 @@ async function executeProactiveCheckIn(
   const recentInteractions = (ego.memories ?? [])
     .filter((m) => m.type === "interaction" && m.tags.includes("inbound"))
     .sort((a, b) => b.timestamp - a.timestamp)
-    .slice(0, 3)
-    .map((m) => m.content.slice(0, 120))
+    .slice(0, 8)
+    .map((m) => m.content.slice(0, 500))
     .join(" | ");
   const needsSummary = Object.entries(ego.needs)
     .map(([_, n]) => `${n.name}: ${n.current.toFixed(0)}/${n.ideal}`)
@@ -2377,6 +2561,7 @@ async function executeProactiveCheckIn(
   const guidanceConfidence = typeof thought.actionParams?.guidanceConfidence === "number"
     ? thought.actionParams.guidanceConfidence : 0;
   const longitudinalUserModel = mentorGuidance ? describeUserModel(ego) : "";
+  const depth = classifyProactiveResponseDepth(thought);
 
   if (!llmGenerator) {
     return {
@@ -2406,6 +2591,7 @@ This is a calibrated guidance opportunity, not a diagnosis. Explain which observ
 ${langInstruction}
 
 Write a proactive message that is useful on receipt. Requirements:
+${proactiveDepthInstruction(depth)}
 1. Reference the selected project, goal, finding, or recent topic specifically
 2. Lead with one concrete observation, judgment, warning, recommendation, or immediately actionable next step
 3. Do not merely ask how it is going; do not make relationship maintenance the main content
@@ -2418,7 +2604,7 @@ Write a proactive message that is useful on receipt. Requirements:
 10. If there is no decision-changing information beyond previous outreach, output NO_MESSAGE instead of filling a schedule
 11. For longitudinal guidance, never reduce a person to a personality label; use patterns only as tentative evidence and preserve the user's agency
 
-Output the message directly, no explanation.`;
+Output only the user-facing message. Do not explain the generation process, but do explain the substance and reasoning as fully as the selected depth warrants.`;
 
   let messageContent: string;
   try {
@@ -2451,6 +2637,17 @@ Output the message directly, no explanation.`;
     log.info(`Proactive check-in skipped: ${quality.reason ?? "quality-gate"}`);
     return { result: { type: "proactive-check-in", success: true, result: `skipped-${quality.reason ?? "quality-gate"}` }, metricsChanged: [] };
   }
+  const depthAdjusted = await ensureProactiveMessageDepth(messageContent, thought, ego, llmGenerator);
+  if (!depthAdjusted) {
+    return { result: { type: "proactive-check-in", success: true, result: "skipped-incomplete-message" }, metricsChanged: [] };
+  }
+  if (depthAdjusted !== messageContent) {
+    messageContent = depthAdjusted;
+    quality = await assessOutgoingProactiveMessageSemantically(messageContent, ego, llmGenerator);
+    if (!quality.ok) {
+      return { result: { type: "proactive-check-in", success: true, result: `skipped-${quality.reason ?? "quality-gate"}` }, metricsChanged: [] };
+    }
+  }
 
   const sendLimit = await getProactiveMessageLimitReason(
     ego,
@@ -2479,7 +2676,7 @@ Output the message directly, no explanation.`;
   }
 
   return {
-    result: { type: "proactive-check-in", success: true, result: messageContent },
+    result: { type: "proactive-check-in", success: true, result: messageContent, data: { delivered: true } },
     metricsChanged: [
       { need: "connection", delta: 6, reason: "proactive check-in with user" },
       { need: "meaning", delta: 3, reason: "reaching out strengthens meaning" },

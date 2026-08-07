@@ -7,6 +7,8 @@ export interface KarmaLabSummary {
   disagreementRate: number;
   adaptiveDecisions: number;
   adaptiveApplications: number;
+  actionTransitions: number;
+  capabilityChanges: number;
   experiences: number;
   successes: number;
   failures: number;
@@ -33,6 +35,8 @@ export function summarizeKarmaState(state: KarmaStateFile): KarmaLabSummary {
     disagreementRate: shadow.length > 0 ? disagreements / shadow.length : 0,
     adaptiveDecisions: state.decisions.filter((decision) => decision.mode === "adaptive").length,
     adaptiveApplications: state.decisions.filter((decision) => decision.adaptiveApplied).length,
+    actionTransitions: state.actionTransitions.length,
+    capabilityChanges: state.actionTransitions.filter((transition) => transition.kind === "capability-change").length,
     experiences: state.experiences.length,
     successes,
     failures,

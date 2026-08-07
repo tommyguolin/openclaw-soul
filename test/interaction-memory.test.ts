@@ -53,6 +53,20 @@ test("interaction ingestion stores inbound and outbound text with provenance and
   }
 });
 
+test("interaction ingestion preserves enough long-form context for proactive explanations", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-long-interaction-"));
+  try {
+    const service = new ThoughtService({ storePath: path.join(directory, "ego.json") });
+    const longMessage = `Detailed architecture context. ${"Evidence and tradeoff. ".repeat(60)}`;
+    await service.recordInteractionWithText({ type: "inbound", text: longMessage, messageId: "long-1" });
+    const memory = (await service.getEgoState()).memories.find((item) => item.sourceMessageId === "long-1");
+    assert.equal(memory?.content, longMessage);
+    assert.ok((memory?.content.length ?? 0) > 1_000);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("short non-Latin messages are retained for model semantic classification", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-short-language-"));
   try {

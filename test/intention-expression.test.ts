@@ -144,6 +144,13 @@ test("ExpressionStore separates proposal creation from sent/withheld resolution"
   const withheld = await store.resolve(proposal.id, false, "bad-timing");
   assert.equal(withheld?.status, "withheld");
   assert.equal(withheld?.withheldReason, "bad-timing");
+
+  const delivered = await store.propose({
+    sourceType: "thought", sourceId: "thought-2", content: "Internal draft", reason: "candidate",
+  });
+  await store.resolve(delivered.id, true, undefined, "The complete text delivered to the user.");
+  assert.equal((await store.load()).proposals.find((item) => item.id === delivered.id)?.content,
+    "The complete text delivered to the user.");
 });
 
 test("expression feedback keeps observations separate and no-reply neutral", async () => {
@@ -167,6 +174,28 @@ test("expression feedback keeps observations separate and no-reply neutral", asy
   assert.equal(adapted.policy.minimumAgeMultiplier > 1, true);
 });
 
+test("ExpressionStore repairs legacy sentinel outputs that were falsely marked sent", async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-expression-repair-"));
+  try {
+    const store = new ExpressionStore(path.join(dir, "expressions.json"));
+    const falseSend = await store.propose({
+      sourceType: "thought", sourceId: "research-empty", content: "no-actionable-topic-found", reason: "legacy result",
+    });
+    const realSend = await store.propose({
+      sourceType: "thought", sourceId: "real-message", content: "A concrete finding", reason: "delivered",
+    });
+    await store.resolve(falseSend.id, true);
+    await store.resolve(realSend.id, true);
+
+    assert.deepEqual(await store.repairLegacyFalseSends(), [falseSend.id]);
+    const proposals = (await store.load()).proposals;
+    assert.equal(proposals.find((item) => item.id === falseSend.id)?.status, "withheld");
+    assert.equal(proposals.find((item) => item.id === realSend.id)?.status, "sent");
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("adaptive feedback slows cadence after repeated no-reply without rating content negatively", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-expression-pacing-"));
   const store = new ExpressionFeedbackStore(path.join(dir, "feedback.json"), "adaptive");
@@ -183,6 +212,29 @@ test("adaptive feedback slows cadence after repeated no-reply without rating con
   assert.ok(state.policy.minimumAgeMultiplier > 1);
   assert.ok(state.policy.interruptionCost > 0.5);
   assert.equal(state.events.every((event) => event.inference.label === "unclear"), true);
+});
+
+test("adaptive no-reply pacing is bounded and recalibrates after legacy feedback removal", async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-expression-recalibration-"));
+  try {
+    const store = new ExpressionFeedbackStore(path.join(dir, "feedback.json"), "adaptive");
+    for (let index = 0; index < 30; index += 1) {
+      await store.observeNoReply({
+        id: `proposal-${index}`, sourceType: "thought", sourceId: `thought-${index}`,
+        content: "A delivered suggestion", reason: "delivered", status: "sent",
+        createdAt: Date.now(), evaluatedAt: Date.now(),
+      });
+    }
+    assert.equal((await store.load()).policy.minimumAgeMultiplier, 1.5);
+
+    const policy = await store.recalibrate(Array.from({ length: 30 }, (_, index) => `proposal-${index}`));
+    assert.deepEqual(policy, {
+      minimumAgeMultiplier: 1, valueThresholdDelta: 0, interruptionCost: 0.5, samples: 0,
+    });
+    assert.equal((await store.load()).events.length, 0);
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("seven-day proactive help quality separates useful, negative, engaged, and unknown outcomes", () => {

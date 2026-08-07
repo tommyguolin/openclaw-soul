@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { __testOnlyClassifySkipOutcome, assessOutgoingProactiveMessage, getActionCooldownState, getProactiveMessageLimitReasonForMemories, isLocalProjectEvidenceQuery, isRepairableProactiveQualityReason, markActionExecuted } from "../src/action-executor.js";
+import { __testOnlyClassifySkipOutcome, assessOutgoingProactiveMessage, classifyProactiveResponseDepth, getActionCooldownState, getProactiveMessageLimitReasonForMemories, isLikelyIncompleteProactiveMessage, isLocalProjectEvidenceQuery, isRepairableProactiveQualityReason, markActionExecuted } from "../src/action-executor.js";
 import { createDefaultEgoState, saveEgoStore } from "../src/ego-store.js";
 import { buildMaintenanceBacklog, collectKnownLocalEvidenceTargets, detectMaintenanceOpportunities, detectThoughtOpportunities, generateIntelligentThought, getActionForOpportunity, type DetectedThoughtOpportunity } from "../src/intelligent-thought.js";
 import { ThoughtService } from "../src/thought-service.js";
@@ -11,6 +11,45 @@ import { ThoughtPool } from "../src/thought-pool.js";
 import { buildUserLanguageInstruction, supportsLocalMessageTemplate } from "../src/language-context.js";
 import { executeThoughtAction } from "../src/action-executor.js";
 import type { EgoState, SoulMemory, Thought, ThoughtGenerationContext } from "../src/types.js";
+
+test("expression outcomes require explicit confirmed delivery", () => {
+  const service = new ThoughtService();
+  const internals = service as unknown as {
+    actionResultWasExpressed(result: unknown): boolean;
+  };
+  assert.equal(internals.actionResultWasExpressed({
+    result: { type: "proactive-research", success: true, result: "no-actionable-topic-found" }, metricsChanged: [],
+  }), false);
+  assert.equal(internals.actionResultWasExpressed({
+    result: { type: "send-message", success: true, result: "NO_MESSAGE" }, metricsChanged: [],
+  }), false);
+  assert.equal(internals.actionResultWasExpressed({
+    result: { type: "proactive-check-in", success: true, result: "A useful message", data: { delivered: true } },
+    metricsChanged: [],
+  }), true);
+});
+
+test("proactive response depth preserves concise social notes but expands technical guidance", () => {
+  const base = {
+    id: "depth", type: "help-offer", content: "A small reminder to take a break during a busy day.", trigger: "opportunity",
+    source: "scheduled", triggerDetail: "natural check-in", motivation: "A warm check-in", targetMetrics: [],
+    priority: 70, createdAt: Date.now(), expiresAt: Date.now() + 60_000, executed: false, relatedNeeds: [],
+    actionType: "proactive-check-in",
+  } as Thought;
+  assert.equal(classifyProactiveResponseDepth(base), "brief");
+  assert.equal(classifyProactiveResponseDepth({
+    ...base, actionParams: { dailyHelp: true },
+  }), "standard");
+  assert.equal(classifyProactiveResponseDepth({
+    ...base, actionParams: { mentorGuidance: true },
+  }), "deep");
+});
+
+test("proactive completion guard rejects dangling long messages", () => {
+  assert.equal(isLikelyIncompleteProactiveMessage("A short but complete reminder"), false);
+  assert.equal(isLikelyIncompleteProactiveMessage(`${"This is evidence-backed technical analysis. ".repeat(10)}unfinished ending`), true);
+  assert.equal(isLikelyIncompleteProactiveMessage(`${"This is evidence-backed technical analysis. ".repeat(10)}The final step is clear.`), false);
+});
 
 function context(inputEgo?: ReturnType<typeof createDefaultEgoState>): ThoughtGenerationContext {
   const ego = inputEgo ?? createDefaultEgoState();
@@ -1123,6 +1162,249 @@ test("conversation replay follows the latest semantic turn instead of reviving a
   const opportunities = detectThoughtOpportunities(context(ego));
   assert.equal(opportunities.some((item) => item.triggerDetail.includes("frühere Kontingent")), false);
   assert(opportunities.some((item) => item.triggerDetail.includes("Handelsstrategie")));
+});
+
+test("a substantive outbound answer closes the latest question replay", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 4 * 60 * 60 * 1000;
+  ego.memories = [{
+    id: "architecture-question", type: "interaction",
+    content: "Is the current plugin architecture controllable, and what design risks remain?",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 4 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound", "development", "design"], semanticSignals: ["question"],
+  }, {
+    id: "architecture-answer", type: "interaction",
+    content: "The architecture remains controllable because cognition, expression, and actions have separate gates. The main remaining risk is repeated replay of already answered work, so closure must be durable and independently testable.",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 2 * 60 * 60 * 1000,
+    tags: ["conversation", "outbound", "proactive", "development", "design"],
+  }];
+
+  const opportunities = detectThoughtOpportunities(context(ego));
+  assert.equal(opportunities.some((item) => item.triggerDetail.includes("current plugin architecture")), false);
+});
+
+test("an unrelated late outbound message does not falsely close a question", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 4 * 60 * 60 * 1000;
+  ego.memories = [{
+    id: "retry-question", type: "interaction",
+    content: "What retry policy should the project use for idempotent jobs?",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 4 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound", "project:jobs", "topic:retries"], semanticSignals: ["question"],
+  }, {
+    id: "unrelated-message", type: "interaction",
+    content: "A short walk and a glass of water may make the afternoon easier. This note is unrelated to engineering work and contains no project guidance.",
+    emotion: 0.2, valence: "positive", importance: 0.5, timestamp: now - 2 * 60 * 60 * 1000,
+    tags: ["conversation", "outbound", "proactive", "topic:wellbeing"],
+  }];
+
+  const replay = detectThoughtOpportunities(context(ego)).find((item) =>
+    item.triggerDetail.includes("retry policy"));
+  assert.equal(replay?.suggestedAction, "search-web");
+  assert.equal(replay?.actionParams?.conversationReplayMemoryId, "retry-question");
+});
+
+test("durable replay progress converts research into one delivery attempt", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 60 * 60 * 1000;
+  ego.memories = [{
+    id: "researched-question", type: "interaction",
+    content: "What recovery guarantees does a durable scheduler provide after a process restart?",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 60 * 60 * 1000,
+    tags: ["conversation", "inbound", "topic:scheduler"], semanticSignals: ["question"],
+  }];
+  ego.conversationReplayState = {
+    "researched-question": {
+      sourceTimestamp: now - 60 * 60 * 1000,
+      researchAttempts: 1,
+      deliveryAttempts: 0,
+      lastResearchAt: now - 30 * 60 * 1000,
+    },
+  };
+
+  const replay = detectThoughtOpportunities(context(ego)).find((item) =>
+    item.triggerDetail.includes("durable scheduler"));
+  assert.equal(replay?.suggestedAction, "send-message");
+  assert.equal(replay?.actionParams?.conversationReplayMemoryId, "researched-question");
+});
+
+test("exhausted replay delivery cannot starve later proactive candidates", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 8 * 60 * 60 * 1000;
+  ego.memories = [{
+    id: "exhausted-question", type: "interaction",
+    content: "What are the unresolved tradeoffs in the old deployment design?",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 8 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound", "topic:deployment"], semanticSignals: ["question"],
+  }];
+  ego.conversationReplayState = {
+    "exhausted-question": {
+      sourceTimestamp: now - 8 * 60 * 60 * 1000,
+      researchAttempts: 1,
+      deliveryAttempts: 2,
+      exhaustedAt: now - 4 * 60 * 60 * 1000,
+    },
+  };
+
+  const opportunities = detectThoughtOpportunities(context(ego));
+  assert.equal(opportunities.some((item) => item.triggerDetail.includes("old deployment question")), false);
+});
+
+test("overnight replay simulation performs at most one research and one delivery", () => {
+  const ego = createDefaultEgoState();
+  const originalNow = Date.now;
+  const base = originalNow();
+  ego.lastInteractionTime = base;
+  ego.memories = [{
+    id: "overnight-question", type: "interaction",
+    content: "What is the safest retry design for the overnight worker?",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: base,
+    tags: ["conversation", "inbound", "topic:worker"], semanticSignals: ["question"],
+  }];
+  ego.conversationReplayState = {};
+  let researchCount = 0;
+  let deliveryCount = 0;
+
+  try {
+    for (let cycle = 1; cycle <= 24; cycle++) {
+      const cycleNow = base + cycle * 30 * 60 * 1000;
+      Date.now = () => cycleNow;
+      const replay = detectThoughtOpportunities(context(ego)).find((item) =>
+        item.actionParams?.conversationReplayMemoryId === "overnight-question");
+      if (replay?.suggestedAction === "search-web") {
+        researchCount += 1;
+        ego.conversationReplayState!["overnight-question"] = {
+          sourceTimestamp: base,
+          researchAttempts: 1,
+          deliveryAttempts: 0,
+          lastResearchAt: cycleNow,
+        };
+      } else if (replay?.suggestedAction === "send-message") {
+        deliveryCount += 1;
+        ego.conversationReplayState!["overnight-question"] = {
+          ...ego.conversationReplayState!["overnight-question"],
+          deliveryAttempts: 1,
+          lastDeliveryAt: cycleNow,
+          closedAt: cycleNow,
+        };
+        ego.memories.push({
+          id: "overnight-answer", type: "interaction",
+          content: "Use bounded retries, persist attempt state, and make successful delivery close the source question across process restarts.",
+          emotion: 0, valence: "neutral", importance: 0.8, timestamp: cycleNow,
+          tags: ["conversation", "outbound", "proactive", "conversation-replay-answer:overnight-question"],
+        });
+      }
+    }
+  } finally {
+    Date.now = originalNow;
+  }
+
+  assert.equal(researchCount, 1);
+  assert.equal(deliveryCount, 1);
+});
+
+test("search execution persists replay progress across process restarts", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-replay-progress-"));
+  const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+  const stateDir = path.join(directory, "state");
+  const storePath = path.join(stateDir, "soul", "ego.json");
+  process.env.OPENCLAW_STATE_DIR = stateDir;
+
+  try {
+    const ego = createDefaultEgoState();
+    const sourceTimestamp = Date.now() - 20 * 60 * 1000;
+    const question: SoulMemory = {
+      id: "persisted-replay-question", type: "interaction",
+      content: "How should idempotent background jobs recover after a restart?",
+      emotion: 0, valence: "neutral", importance: 0.8, timestamp: sourceTimestamp,
+      tags: ["conversation", "inbound", "topic:jobs"], semanticSignals: ["question"],
+    };
+    ego.memories = [question];
+    await saveEgoStore(storePath, { version: 3, ego, createdAt: Date.now(), updatedAt: Date.now() });
+
+    const thought: Thought = {
+      id: "persisted-replay-thought", type: "conversation-replay",
+      content: "Research a bounded recovery policy for the unanswered job question.",
+      trigger: "memory", source: "user-interaction", triggerDetail: "unanswered question",
+      motivation: "Provide one grounded answer", targetMetrics: [], priority: 70,
+      createdAt: Date.now(), expiresAt: Date.now() + 60_000, executed: false,
+      relatedNeeds: ["connection"], actionType: "search-web",
+      actionParams: {
+        query: question.content,
+        conversationReplayMemoryId: question.id,
+        conversationReplaySourceTimestamp: sourceTimestamp,
+      },
+    };
+    await executeThoughtAction(thought, ego, {
+      llmGenerator: async () => "Persist the attempt counter, use bounded retries, and close the source question after confirmed delivery.",
+    });
+
+    const stored = JSON.parse(await fs.promises.readFile(storePath, "utf8"));
+    const progress = stored.ego.conversationReplayState[question.id];
+    assert.equal(progress.researchAttempts, 1);
+    assert.equal(progress.deliveryAttempts, 0);
+    assert.equal(progress.sourceTimestamp, sourceTimestamp);
+  } finally {
+    if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("outbound messages never become conversation replay sources", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 3 * 60 * 60 * 1000;
+  ego.memories = [{
+    id: "inbound-question", type: "interaction",
+    content: "What tradeoff matters most in the queue design?",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 3 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound", "topic:queue"], semanticSignals: ["question"],
+  }, {
+    id: "outbound-answer", type: "interaction",
+    content: "The distinctive outbound answer says bounded retries matter more than raw throughput because recovery must remain observable and reversible.",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 2 * 60 * 60 * 1000,
+    tags: ["conversation", "outbound", "proactive", "topic:queue"],
+  }];
+
+  const opportunities = detectThoughtOpportunities(context(ego));
+  assert.equal(opportunities.some((item) => item.triggerDetail.includes("distinctive outbound answer")), false);
+});
+
+test("model-backed learning attempts prevent repeated project and challenge loops", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  const project = "Build a durable queue with observable recovery state";
+  const challenge = "The nightly worker failed after a process restart and lost its retry state.";
+  ego.lastInteractionTime = now - 4 * 60 * 60 * 1000;
+  ego.userFacts.push({
+    id: "queue-project", category: "project", content: project, confidence: 0.95,
+    source: "explicit", firstMentionedAt: now - 2 * 24 * 60 * 60 * 1000,
+    updatedAt: now - 2 * 24 * 60 * 60 * 1000, timesConfirmed: 1,
+  });
+  ego.memories = [{
+    id: "worker-challenge", type: "interaction", content: challenge,
+    emotion: -0.2, valence: "negative", importance: 0.8, timestamp: now - 4 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound", "topic:worker"], semanticSignals: ["problem"],
+  }, {
+    id: "project-learning", type: "learning",
+    content: `Learned "${project}": Persist recovery state before scheduling another attempt.`,
+    emotion: 0.2, valence: "positive", importance: 0.6, timestamp: now - 2 * 60 * 60 * 1000,
+    tags: ["learning", "reflection", project.toLowerCase()], evidenceKind: "model",
+  }, {
+    id: "challenge-learning", type: "learning",
+    content: `Search topic (LLM): ${challenge.slice(0, 50)}. Understanding: bounded retries need durable state.`,
+    emotion: 0.2, valence: "positive", importance: 0.6, timestamp: now - 60 * 60 * 1000,
+    tags: ["search", "llm-fallback", challenge.slice(0, 50).toLowerCase()], evidenceKind: "model",
+  }];
+
+  const opportunities = detectThoughtOpportunities(context(ego));
+  assert.equal(opportunities.some((item) => item.triggerDetail.includes(`User's project: "${project}`)), false);
+  assert.equal(opportunities.some((item) => item.triggerDetail.includes("User had a challenge")), false);
 });
 
 test("structured semantics route a non-English code-change directive to the agent", () => {
