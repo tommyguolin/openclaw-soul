@@ -800,6 +800,77 @@ test("session recovery preserves tool-result evidence when there is no substanti
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
 });
+test("session recovery preserves a complete Status: partial report body written via a tool result", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-session-partial-report-"));
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = directory;
+  process.env.HOME = directory;
+
+  try {
+    const { __testOnlyExtractResultFromSessions } = await import(`../src/autonomous-actions.js?session-partial-report=${Date.now()}`);
+    const sessionsDir = path.join(directory, ".openclaw", "agents", "main", "sessions");
+    await fs.promises.mkdir(sessionsDir, { recursive: true });
+    const resultFilePath = path.join(directory, "partial-result.md");
+    // The subagent wrote a genuine Status: partial report body through a tool
+    // result that carries the task's durable identity, but produced almost no
+    // assistant narration. This full partial body must be preserved as the
+    // result, not collapsed into an excerpt-based partial summary that only
+    // keeps the longest text line.
+    const partialReport = `Status: partial
+Task: partial-report-task
+Finished: 2026-08-19T00:00:00.000Z
+
+## Outcome
+Located the stale-timeout race in resolveSubagentFinalReport.
+
+## Changes
+Added a guard in src/autonomous-actions.ts so a skeleton report is not stored as the final result.
+
+## Verification
+npm test passed 30/30 and typecheck passed.
+
+## Metrics
+Report recovery success rate improved in the before/after comparison.
+
+## Next
+Tighten the hasUsefulPartial threshold to avoid generic summaries.`;
+    const sessionLog = [
+      { type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: partial-report-task\n${resultFilePath}` } },
+      { type: "tool.result", tool: "write", data: { output: partialReport } },
+      { type: "message", message: { role: "assistant", content: "Done." } },
+    ].map((entry) => JSON.stringify(entry)).join("\n");
+    await fs.promises.writeFile(path.join(sessionsDir, "partial-report.jsonl"), sessionLog, "utf8");
+
+    const task = {
+      id: "partial-report-task",
+      title: "Partial report body test",
+      description: "Preserve a full partial report body written via a tool result",
+      status: "in-progress",
+      createdAt: Date.now() - 1_000,
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+    const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
+    assert.equal(recovered?.status, "failed");
+    // The full partial report body (with section headings and its own Status
+    // line) must be preserved, not replaced by an excerpt-based summary that
+    // only carries the single longest text.
+    assert.match(recovered?.result ?? "", /## Outcome/);
+    assert.match(recovered?.result ?? "", /stale-timeout race/);
+    assert.match(recovered?.result ?? "", /## Next/);
+    assert.match(recovered?.result ?? "", /^Status: partial/m);
+  } finally {
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("successful subagent runs with only skeleton output are downgraded to partial reports", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-skeleton-output-"));

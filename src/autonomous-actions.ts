@@ -3308,6 +3308,23 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
           return { status: reportStatusToTaskStatus(candidate) === "failed" ? "failed" : "completed", result: candidate };
         }
       }
+      // A subagent that wrote a genuine `Status: partial`/`Status: blocked`
+      // report through a tool result (e.g. a write whose output echoes the
+      // report) produced a complete partial report body, not just an excerpt.
+      // Preserve that full body instead of collapsing it into a generic
+      // excerpt-based partial summary. Gate on the terminal status and a
+      // meaningful body so a bare `Status: partial` header is not mistaken for
+      // a substantive report.
+      const substantivePartial = reportCandidates
+        .slice()
+        .sort((a, b) => b.length - a.length)[0];
+      if (substantivePartial
+        && (taskReportStatus(substantivePartial) === "partial" || taskReportStatus(substantivePartial) === "blocked")
+        && substantivePartial.length > 80
+        && !isPlaceholderTaskReport(substantivePartial)
+        && !hasUnresolvedTemplatePlaceholders(substantivePartial)) {
+        return { status: "failed", result: substantivePartial };
+      }
       const hasUsefulPartial = (source: string): boolean =>
         // Language-agnostic: a subagent may write its evidence in English,
         // Chinese (zh-CN) or a mix, so the useful-partial gate must not rely on
