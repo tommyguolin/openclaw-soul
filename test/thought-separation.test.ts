@@ -10,6 +10,7 @@ import { ThoughtService } from "../src/thought-service.js";
 import { ThoughtPool } from "../src/thought-pool.js";
 import { buildUserLanguageInstruction, supportsLocalMessageTemplate } from "../src/language-context.js";
 import { executeThoughtAction } from "../src/action-executor.js";
+import { shouldGenerateThought } from "../src/thought.js";
 import type { EgoState, SoulMemory, Thought, ThoughtGenerationContext } from "../src/types.js";
 
 test("expression outcomes require explicit confirmed delivery", () => {
@@ -231,12 +232,86 @@ test("low thoughtFrequency raises thought budget for observation runs", () => {
   assert.equal(internals.reserveLLMCallBudget("critical"), false);
 });
 
-test("low thoughtFrequency shortens proactive action cooldowns for observation runs", () => {
+test("accelerated observation removes proactive action time locks", () => {
   markActionExecuted("proactive-content-push");
   const normal = getActionCooldownState("proactive-content-push", 1);
   const observation = getActionCooldownState("proactive-content-push", 0.3);
   assert.equal(normal.cooldownMs, 60 * 60 * 1000);
-  assert.equal(observation.cooldownMs, 20 * 60 * 1000);
+  assert.equal(observation.cooldownMs, 0);
+});
+
+test("accelerated observation permits cognition on every polling cycle", () => {
+  const ego = createDefaultEgoState();
+  assert.equal(shouldGenerateThought({
+    ...context(ego),
+    thoughtFrequency: 0.35,
+    timeSinceLastThought: 0,
+    timeSinceLastInteraction: 0,
+  }), true);
+});
+
+test("accelerated observation never pauses polling after empty cycles", () => {
+  const service = new ThoughtService({ thoughtFrequency: 0.35 });
+  type BackoffInternals = {
+    applySkipBackoff(reason: string): void;
+    consecutiveSkipCount: number;
+    backoffTimeoutId: ReturnType<typeof setTimeout> | null;
+  };
+  const internals = service as unknown as BackoffInternals;
+  for (let index = 0; index < 20; index++) internals.applySkipBackoff("no distinct candidate");
+  assert.equal(internals.consecutiveSkipCount, 0);
+  assert.equal(internals.backoffTimeoutId, null);
+});
+
+test("service polls never overlap while a slow thought cycle is active", async () => {
+  const service = new ThoughtService({ thoughtFrequency: 0.35 });
+  let releaseFirst!: () => void;
+  const firstBlocked = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  let thoughtCycles = 0;
+  type TickInternals = {
+    tick(): Promise<void>;
+    applyDecay(): Promise<void>;
+    runExpiryIfDue(): Promise<void>;
+    resolveStalePendingEntries(): Promise<void>;
+    pollActiveTasks(): Promise<void>;
+    activeConversationQuietRemainingMs(): Promise<number>;
+    syncSelfImprovementGoal(): Promise<void>;
+    maybeRefreshWorkspaceContext(): Promise<void>;
+    flushPendingMessage(): Promise<void>;
+    runMaintenanceIfDue(): Promise<boolean>;
+    checkAndGenerateThought(): Promise<void>;
+    runCognitionObserverIfEnabled(): Promise<void>;
+    maybeGenerateShadowThought(): Promise<void>;
+    maybeAttendThoughtPoolCandidate(): Promise<void>;
+    maybeExpressMatureThought(): Promise<void>;
+  };
+  const internals = service as unknown as TickInternals;
+  internals.applyDecay = async () => {};
+  internals.runExpiryIfDue = async () => {};
+  internals.resolveStalePendingEntries = async () => {};
+  internals.pollActiveTasks = async () => {};
+  internals.activeConversationQuietRemainingMs = async () => 0;
+  internals.syncSelfImprovementGoal = async () => {};
+  internals.maybeRefreshWorkspaceContext = async () => {};
+  internals.flushPendingMessage = async () => {};
+  internals.runMaintenanceIfDue = async () => false;
+  internals.checkAndGenerateThought = async () => {
+    thoughtCycles += 1;
+    if (thoughtCycles === 1) await firstBlocked;
+  };
+  internals.runCognitionObserverIfEnabled = async () => {};
+  internals.maybeGenerateShadowThought = async () => {};
+  internals.maybeAttendThoughtPoolCandidate = async () => {};
+  internals.maybeExpressMatureThought = async () => {};
+
+  const first = internals.tick();
+  await new Promise((resolve) => setImmediate(resolve));
+  await internals.tick();
+  assert.equal(thoughtCycles, 1);
+  releaseFirst();
+  await first;
+  await internals.tick();
+  assert.equal(thoughtCycles, 2);
 });
 
 test("expression frequency can preserve production pacing during accelerated cognition", () => {
@@ -577,6 +652,42 @@ test("generic opportunity families receive longer cooldowns", () => {
   assert.deepEqual(internals.filterSuppressedOpportunities([{ ...push, triggerDetail: "another generic push" }]), []);
 });
 
+test("accelerated observation never time-suppresses an opportunity family", () => {
+  const service = new ThoughtService({ thoughtFrequency: 0.35 });
+  const opportunity = {
+    type: "opportunity-detected", trigger: "curiosity", triggerDetail: "first useful angle",
+    priority: 73, source: "user-interaction", relatedNeeds: [], motivation: "share",
+    suggestedAction: "proactive-content-push",
+  } as const;
+  type FamilyInternals = {
+    suppressOpportunityFamilyAfterSelection(item: any): void;
+    filterSuppressedOpportunities(items: any[]): any[];
+  };
+  const internals = service as unknown as FamilyInternals;
+  internals.suppressOpportunityFamilyAfterSelection(opportunity);
+  const next = { ...opportunity, triggerDetail: "second useful angle" };
+  assert.deepEqual(internals.filterSuppressedOpportunities([next]), [next]);
+});
+
+test("accelerated observation tracks no-progress results without blocking another attempt", () => {
+  const service = new ThoughtService({ thoughtFrequency: 0.35 });
+  const opportunity = {
+    type: "opportunity-detected", trigger: "curiosity", triggerDetail: "external discovery",
+    priority: 73, source: "user-interaction", relatedNeeds: [], motivation: "share",
+    suggestedAction: "proactive-content-push",
+  } as const;
+  type BackoffInternals = {
+    noProgressActionBackoff: Record<string, { count: number; until: number }>;
+    updateNoProgressBackoff(actionType: string, result: string): void;
+    isOpportunityActionReady(item: any, ego: EgoState): boolean;
+  };
+  const internals = service as unknown as BackoffInternals;
+  internals.updateNoProgressBackoff("proactive-content-push", "skipped-no-fresh-finding");
+  internals.updateNoProgressBackoff("proactive-content-push", "skipped-no-fresh-finding");
+  assert.deepEqual(internals.noProgressActionBackoff["proactive-content-push"], { count: 2, until: 0 });
+  assert.equal(internals.isOpportunityActionReady(opportunity, createDefaultEgoState()), true);
+});
+
 test("daily help routes concrete user context to proactive check-in", () => {
   const ego = createDefaultEgoState();
   const now = Date.now();
@@ -625,12 +736,12 @@ test("daily help rotates away from a recently covered topic without limiting tot
     id: "recent-covered-topic", type: "interaction",
     content: "The bd1d7cd goal-alignment false-positive loop was fixed and verified.",
     emotion: 0.5, valence: "positive", importance: 0.7,
-    timestamp: now - 3 * 60 * 60 * 1000,
+    timestamp: now - 7 * 60 * 60 * 1000,
     tags: ["conversation", "outbound", "proactive", "proactive-check-in"],
   }];
   const opportunities = detectThoughtOpportunities({
     ...context(ego),
-    timeSinceLastInteraction: 3 * 60 * 60 * 1000,
+    timeSinceLastInteraction: 7 * 60 * 60 * 1000,
   });
   const help = opportunities.find((item) => item.type === "help-offer");
   assert.ok(help);
@@ -914,6 +1025,28 @@ test("discovery actions rotate toward a type not attempted recently", () => {
   assert.equal(internals.selectBestOpportunity([content, learn], ego), learn);
 });
 
+test("accelerated selection rotates after a considered but unsent content push", () => {
+  const service = new ThoughtService({ thoughtFrequency: 0.35 });
+  const ego = createDefaultEgoState();
+  const content = {
+    type: "opportunity-detected", trigger: "curiosity", triggerDetail: "content",
+    priority: 99, source: "user-interaction", relatedNeeds: [], motivation: "share",
+    suggestedAction: "proactive-content-push",
+  } as const;
+  const checkIn = {
+    type: "help-offer", trigger: "connection", triggerDetail: "useful check-in",
+    priority: 98, source: "scheduled", relatedNeeds: [], motivation: "help",
+    suggestedAction: "proactive-check-in",
+  } as const;
+  type SelectionInternals = {
+    recentActionHistory: string[];
+    selectBestOpportunity<T>(items: T[], state: EgoState): T | undefined;
+  };
+  const internals = service as unknown as SelectionInternals;
+  internals.recentActionHistory = ["proactive-content-push"];
+  assert.equal(internals.selectBestOpportunity([content, checkIn], ego), checkIn);
+});
+
 test("an untried proactive check-in is not permanently starved by chat messages", () => {
   const service = new ThoughtService();
   const ego = createDefaultEgoState();
@@ -1164,6 +1297,482 @@ test("conversation replay follows the latest semantic turn instead of reviving a
   assert(opportunities.some((item) => item.triggerDetail.includes("Handelsstrategie")));
 });
 
+test("project cockpit requires verified project evidence and reports each update once", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.projectContexts = [{
+    root: "C:\\work\\reliable-service", name: "reliable-service", source: "agent-tool", confidence: 1,
+    lastObservedAt: now - 5 * 60 * 1000, lastModifiedAt: now - 10 * 60 * 1000,
+    observedFiles: ["src/worker.ts"], modifiedFiles: ["src/worker.ts"], verificationCommands: ["npm test"],
+  }];
+
+  const cockpit = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { projectCockpit: true },
+  }).find((item) => item.actionParams?.projectCockpit === true);
+  assert.ok(cockpit);
+  assert.equal(cockpit?.suggestedAction, "proactive-check-in");
+  assert.match(String(cockpit?.actionParams?.projectVerification), /npm test/);
+
+  ego.memories.push({
+    id: "cockpit-delivered", type: "interaction", content: "Verified project update delivered.",
+    emotion: 0, valence: "neutral", importance: 0.7, timestamp: now,
+    tags: ["conversation", "outbound", "proactive", "project-cockpit"],
+  });
+  const repeated = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { projectCockpit: true },
+  });
+  assert.equal(repeated.some((item) => item.actionParams?.projectCockpit === true), false);
+});
+
+test("interest radar rotates a sourced exploration lens every six hours", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.userFacts.push({
+    id: "interest-radar", category: "interest", content: "Reliable autonomous systems and agent evaluation",
+    confidence: 0.9, source: "explicit", firstMentionedAt: now - 24 * 60 * 60 * 1000,
+    updatedAt: now - 2 * 60 * 60 * 1000, timesConfirmed: 2,
+  });
+  const radar = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { interestRadar: true },
+  }).find((item) => item.suggestedAction === "proactive-content-push");
+  assert.ok(radar);
+  assert.equal(radar?.actionParams?.interestRadar, true);
+  assert.equal(typeof radar?.actionParams?.explorationLens, "string");
+
+  ego.memories.push({
+    id: "recent-radar", type: "learning", content: "Recent radar delivery", emotion: 0.2,
+    valence: "positive", importance: 0.5, timestamp: now - 2 * 60 * 60 * 1000,
+    tags: ["learning", "proactive-content-push", "interest-radar"], evidenceKind: "web",
+    evidenceSources: ["https://example.com"],
+  });
+  const rested = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { interestRadar: true },
+  });
+  assert.equal(rested.some((item) => item.suggestedAction === "proactive-content-push"), false);
+
+  ego.memories[ego.memories.length - 1]!.timestamp = now - 7 * 60 * 60 * 1000;
+  const eligibleAgain = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { interestRadar: true },
+  });
+  assert.equal(eligibleAgain.some((item) => item.suggestedAction === "proactive-content-push"), true);
+});
+
+test("interest radar separates discovery subjects from operating preferences", async () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.userFacts.push({
+    id: "restart-procedure", category: "project",
+    content: "A working gateway restart command is the canonical restart method after code changes.",
+    confidence: 1, source: "explicit", firstMentionedAt: now - 86_400_000,
+    updatedAt: now - 3_600_000, timesConfirmed: 2,
+  }, {
+    id: "project-location", category: "project",
+    content: "openclaw-soul project located in K:\\test_code",
+    confidence: 1, source: "explicit", firstMentionedAt: now - 86_400_000,
+    updatedAt: now - 3_600_000, timesConfirmed: 2,
+  });
+  ego.userPreferences.push({
+    id: "operating-preference", aspect: "topic_preference",
+    preference: "workspace-specific operational procedures recorded in TOOLS.md",
+    confidence: 0.95, source: "explicit", firstMentionedAt: now - 86_400_000,
+    updatedAt: now - 3_600_000, timesObserved: 2,
+  });
+  const ctx = { ...context(ego), proactivePortfolio: { interestRadar: true } };
+  const radar = detectThoughtOpportunities(ctx).find((item) =>
+    item.suggestedAction === "proactive-content-push");
+  const interests = String(radar?.actionParams?.interests ?? "");
+  assert.match(interests, /openclaw-soul/i);
+  assert.match(interests, /AI companion reliability/i);
+  assert.doesNotMatch(interests, /gateway restart|TOOLS\.md|test_code/i);
+
+  let capturedPrompt = "";
+  await generateIntelligentThought(ctx, {
+    preferOpportunity: radar,
+    llmGenerator: async (prompt) => {
+      capturedPrompt = prompt;
+      return "Investigate a recent external development in autonomous agent evaluation.";
+    },
+  });
+  assert.match(capturedPrompt, /outward-looking discovery thought/);
+  assert.match(capturedPrompt, /openclaw-soul/i);
+  assert.doesNotMatch(capturedPrompt, /canonical restart method|workspace-specific operational procedures/i);
+});
+
+test("operational project facts never become a learn-topic replay", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.userFacts.push({
+    id: "project-location", category: "project",
+    content: "openclaw-soul project located in K:\\test_code",
+    confidence: 1, source: "explicit", firstMentionedAt: now - 86_400_000,
+    updatedAt: now - 3_600_000, timesConfirmed: 2,
+  }, {
+    id: "acceptance", category: "project",
+    content: "Soul Autopilot two-phase acceptance test in progress for openclaw-soul project",
+    confidence: 1, source: "explicit", firstMentionedAt: now - 86_400_000,
+    updatedAt: now - 3_600_000, timesConfirmed: 2,
+  });
+  const opportunities = detectThoughtOpportunities(context(ego));
+  assert.equal(opportunities.some((item) =>
+    item.suggestedAction === "learn-topic" && /project located|acceptance test/i.test(item.triggerDetail)), false);
+});
+
+test("interest radar gives every exploration lens a distinct persistent topic key", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.userFacts.push({
+    id: "interest", category: "interest", content: "Reliable autonomous systems and agent evaluation",
+    confidence: 0.9, source: "explicit", firstMentionedAt: now - 86_400_000,
+    updatedAt: now - 3_600_000, timesConfirmed: 2,
+  });
+  const first = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { interestRadar: true },
+  }).find((item) => item.suggestedAction === "proactive-content-push");
+  assert.ok(first?.actionParams?.proactiveTopicKey);
+  assert.equal(first?.actionParams?.proactiveLane, "interest");
+  assert.equal(typeof first?.actionParams?.proactiveEvidenceAt, "number");
+});
+
+test("curiosity companion asks one focused question per day and rotates for two weeks", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.goals = [];
+  ego.userFacts = [];
+
+  const first = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { curiosityCompanion: true },
+  }).find((item) => item.actionParams?.profileDiscovery === true);
+  assert.ok(first);
+  assert.equal(first?.actionParams?.proactiveLane, "curiosity");
+
+  ego.proactiveThoughtState = { topicAttempts: [{
+    topicKey: String(first?.actionParams?.proactiveTopicKey),
+    lane: "curiosity",
+    subject: String(first?.actionParams?.dailyHelpContext),
+    attemptedAt: now - 2 * 60 * 60 * 1000,
+    evidenceAt: 0,
+    outcome: "delivered",
+  }] };
+  const sameDay = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { curiosityCompanion: true },
+  });
+  assert.equal(sameDay.some((item) => item.actionParams?.profileDiscovery === true), false);
+
+  ego.proactiveThoughtState.topicAttempts[0]!.attemptedAt = now - 25 * 60 * 60 * 1000;
+  const nextDay = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { curiosityCompanion: true },
+  }).find((item) => item.actionParams?.profileDiscovery === true);
+  assert.ok(nextDay);
+  assert.notEqual(nextDay?.actionParams?.proactiveTopicKey, first?.actionParams?.proactiveTopicKey);
+});
+
+test("continuity companion follows up once on a completed concrete problem", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.lastInteractionTime = now - 22 * 60 * 60 * 1000;
+  ego.memories = [
+    {
+      id: "deployment-problem", type: "interaction",
+      content: "The deployment worker loses its retry state after a restart.",
+      emotion: -0.2, valence: "negative", importance: 0.9, timestamp: now - 26 * 60 * 60 * 1000,
+      tags: ["conversation", "inbound", "topic:deployment"], semanticSignals: ["problem"],
+    },
+    {
+      id: "deployment-answer", type: "interaction",
+      content: "Persist the retry state before scheduling another worker attempt, then verify recovery after restart.",
+      emotion: 0.2, valence: "positive", importance: 0.8, timestamp: now - 25 * 60 * 60 * 1000,
+      tags: ["conversation", "outbound", "proactive", "topic:deployment"],
+    },
+  ];
+
+  const candidate = detectThoughtOpportunities({
+    ...context(ego), timeSinceLastInteraction: 22 * 60 * 60 * 1000,
+    proactivePortfolio: { continuityCompanion: true },
+  }).find((item) => item.actionParams?.continuityReview === true);
+  assert.ok(candidate);
+  assert.equal(candidate?.suggestedAction, "proactive-check-in");
+  assert.equal(candidate?.actionParams?.continuityReviewMemoryId, "deployment-problem");
+
+  ego.memories.push({
+    id: "continuity-delivered", type: "interaction", content: "A focused outcome review.",
+    emotion: 0, valence: "neutral", importance: 0.7, timestamp: now,
+    tags: ["conversation", "outbound", "proactive", "continuity-review:deployment-problem"],
+  });
+  const repeated = detectThoughtOpportunities({
+    ...context(ego), timeSinceLastInteraction: 22 * 60 * 60 * 1000,
+    proactivePortfolio: { continuityCompanion: true },
+  });
+  assert.equal(repeated.some((item) => item.actionParams?.continuityReview === true), false);
+});
+
+test("continuity companion stops when the user closes or adopts the prior thread", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.memories = [
+    {
+      id: "prior-problem", type: "interaction", content: "The scheduled job sometimes times out.",
+      emotion: -0.2, valence: "negative", importance: 0.8, timestamp: now - 28 * 60 * 60 * 1000,
+      tags: ["conversation", "inbound"], semanticSignals: ["problem"],
+    },
+    {
+      id: "prior-answer", type: "interaction", content: "Bound the request and persist the retry attempt before running it again.",
+      emotion: 0.1, valence: "positive", importance: 0.8, timestamp: now - 27 * 60 * 60 * 1000,
+      tags: ["conversation", "outbound", "proactive"],
+    },
+    {
+      id: "user-adopted", type: "interaction", content: "I used that approach and it is resolved.",
+      emotion: 0.2, valence: "positive", importance: 0.7, timestamp: now - 24 * 60 * 60 * 1000,
+      tags: ["conversation", "inbound"], semanticSignals: ["adopted", "closure"],
+    },
+  ];
+  const opportunities = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { continuityCompanion: true },
+  });
+  assert.equal(opportunities.some((item) => item.actionParams?.continuityReview === true), false);
+});
+
+test("explicit user commitments enter the agenda ledger without treating a request as a commitment", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-agenda-ledger-"));
+  const storePath = path.join(directory, "ego.json");
+  const service = new ThoughtService({ storePath });
+  const message = "I will compare the two hosting options this week and choose one based on recovery cost.";
+  try {
+    await service.recordInteractionWithText({ type: "inbound", text: message, messageId: "agenda-message" });
+    type AgendaInternals = { llmGenerator?: (prompt: string) => Promise<string> };
+    (service as unknown as AgendaInternals).llmGenerator = async () => JSON.stringify({
+      facts: [],
+      agenda: [{
+        kind: "decision",
+        title: "Choose a hosting option based on recovery cost",
+        nextStep: "Compare the two hosting options",
+        successSignal: "One option is selected with recovery cost documented",
+        timeHorizon: "this week",
+        confidence: 0.95,
+        status: "active",
+      }],
+      semanticSignals: [], topicTags: [], languageCode: "en",
+    });
+    await service.extractUserFacts(message, "agenda-message");
+    const stored = await service.getEgoState();
+    assert.equal(stored.agendaItems.length, 1);
+    assert.equal(stored.agendaItems[0]?.kind, "decision");
+    assert.equal(stored.agendaItems[0]?.nextStep, "Compare the two hosting options");
+
+    (service as unknown as AgendaInternals).llmGenerator = async () => JSON.stringify({
+      facts: [], agenda: [], semanticSignals: ["execution-directive"], topicTags: [], languageCode: "en",
+    });
+    await service.extractUserFacts("Please inspect the gateway logs now.", "assistant-request");
+    assert.equal((await service.getEgoState()).agendaItems.length, 1);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("agenda companion reviews only a due active user agenda revision", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.agendaItems.push({
+    id: "hosting-decision", kind: "decision", title: "Choose a hosting option based on recovery cost",
+    nextStep: "Compare the two hosting options", successSignal: "One option is selected with recovery cost documented",
+    confidence: 0.95, status: "active", createdAt: now - 4 * 24 * 60 * 60 * 1000,
+    updatedAt: now - 4 * 24 * 60 * 60 * 1000, nextReviewAt: now - 60 * 1000,
+  });
+  const candidate = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { agendaCompanion: true },
+  }).find((item) => item.actionParams?.agendaReview === true);
+  assert.ok(candidate);
+  assert.equal(candidate?.actionParams?.agendaItemId, "hosting-decision");
+
+  ego.memories.push({
+    id: "agenda-delivered", type: "interaction", content: "A focused decision checkpoint.",
+    emotion: 0, valence: "neutral", importance: 0.7, timestamp: now,
+    tags: ["conversation", "outbound", "proactive", `agenda-review:hosting-decision:${ego.agendaItems[0]!.updatedAt}`],
+  });
+  const repeated = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { agendaCompanion: true },
+  });
+  assert.equal(repeated.some((item) => item.actionParams?.agendaReview === true), false);
+});
+
+test("adopted decision records receive one outcome checkpoint after a delay", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.agendaItems.push({
+    id: "decision-agenda", kind: "decision", title: "Choose a hosting option",
+    confidence: 0.95, status: "active", createdAt: now - 6 * 24 * 60 * 60 * 1000,
+    updatedAt: now - 6 * 24 * 60 * 60 * 1000,
+  });
+  ego.decisionRecords.push({
+    id: "decision-record", agendaItemId: "decision-agenda", agendaRevision: ego.agendaItems[0]!.updatedAt,
+    title: "Choose a hosting option", recommendation: "Prefer the option with the lower recovery cost.",
+    evidenceSummary: ["Recovery cost is the stated decision rule."], expectedSignal: "Recovery cost is documented.",
+    status: "adopted", createdAt: now - 5 * 24 * 60 * 60 * 1000, outboundAt: now - 4 * 24 * 60 * 60 * 1000,
+  });
+  const candidate = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { agendaCompanion: true },
+  }).find((item) => item.actionParams?.decisionOutcomeReview === true);
+  assert.ok(candidate);
+  assert.equal(candidate?.actionParams?.decisionRecordId, "decision-record");
+
+  ego.memories.push({
+    id: "outcome-checkpoint", type: "interaction", content: "A focused decision outcome check.",
+    emotion: 0, valence: "neutral", importance: 0.7, timestamp: now,
+    tags: ["conversation", "outbound", "proactive", "decision-outcome-review:decision-record"],
+  });
+  const repeated = detectThoughtOpportunities({
+    ...context(ego), proactivePortfolio: { agendaCompanion: true },
+  });
+  assert.equal(repeated.some((item) => item.actionParams?.decisionOutcomeReview === true), false);
+});
+
+test("an explicit outcome report updates only a recently linked decision record", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-decision-feedback-"));
+  const storePath = path.join(directory, "ego.json");
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.agendaItems.push({
+    id: "decision-agenda", kind: "decision", title: "Choose a hosting option",
+    confidence: 0.95, status: "active", createdAt: now - 5 * 24 * 60 * 60 * 1000,
+    updatedAt: now - 5 * 24 * 60 * 60 * 1000,
+  });
+  ego.decisionRecords.push({
+    id: "decision-record", agendaItemId: "decision-agenda", agendaRevision: ego.agendaItems[0]!.updatedAt,
+    title: "Choose a hosting option", recommendation: "Prefer lower recovery cost.", evidenceSummary: [],
+    status: "adopted", createdAt: now - 4 * 24 * 60 * 60 * 1000, outboundAt: now - 3 * 24 * 60 * 60 * 1000,
+  });
+  ego.memories.push({
+    id: "decision-message", type: "interaction", content: "Decision checkpoint delivered.",
+    emotion: 0, valence: "neutral", importance: 0.8, timestamp: now - 3 * 24 * 60 * 60 * 1000,
+    tags: ["conversation", "outbound", "proactive", `agenda-review:decision-agenda:${ego.agendaItems[0]!.updatedAt}`],
+  });
+  await saveEgoStore(storePath, { version: 3, ego, createdAt: now, updatedAt: now });
+  const service = new ThoughtService({ storePath });
+  const outcome = "I selected the lower-cost option, and the recovery budget is now documented.";
+  try {
+    await service.recordInteractionWithText({ type: "inbound", text: outcome, messageId: "decision-outcome" });
+    type SemanticInternals = { llmGenerator?: (prompt: string) => Promise<string> };
+    (service as unknown as SemanticInternals).llmGenerator = async () => JSON.stringify({
+      semanticSignals: ["outcome-report"], languageCode: "en",
+    });
+    await service.classifyInteractionSemantics(outcome, "decision-outcome");
+    const stored = await service.getEgoState();
+    assert.equal(stored.decisionRecords[0]?.status, "completed");
+    assert.equal(stored.decisionRecords[0]?.outcomeNote, outcome);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a withheld daily-help attempt rotates to a different grounded focus", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.goals = [];
+  ego.activeTasks = [];
+  ego.userFacts = [
+    {
+      id: "first", category: "project", content: "Build a reliable recovery checkpoint for long running background work.",
+      confidence: 0.95, source: "explicit", firstMentionedAt: now - 60 * 60 * 1000,
+      updatedAt: now - 60 * 60 * 1000, timesConfirmed: 1,
+    },
+    {
+      id: "second", category: "interest", content: "Improve proactive messages with evidence and varied useful reasoning angles.",
+      confidence: 0.95, source: "explicit", firstMentionedAt: now - 2 * 60 * 60 * 1000,
+      updatedAt: now - 2 * 60 * 60 * 1000, timesConfirmed: 1,
+    },
+  ];
+  const baseline = detectThoughtOpportunities({
+    ...context(ego), timeSinceLastInteraction: 3 * 60 * 60 * 1000,
+  }).find((item) => item.type === "help-offer");
+  assert.ok(baseline);
+
+  ego.proactiveThoughtState = { topicAttempts: [{
+    topicKey: String(baseline?.actionParams?.proactiveTopicKey),
+    lane: baseline?.actionParams?.proactiveLane as "project" | "interest",
+    subject: String(baseline?.actionParams?.dailyHelpContext),
+    attemptedAt: now - 30 * 60 * 1000,
+    evidenceAt: Number(baseline?.actionParams?.proactiveEvidenceAt),
+    outcome: "quality-rejected",
+    detail: "skipped-future-promise",
+  }] };
+  const rotated = detectThoughtOpportunities({
+    ...context(ego), timeSinceLastInteraction: 3 * 60 * 60 * 1000,
+  }).find((item) => item.type === "help-offer");
+  assert.ok(rotated);
+  assert.notEqual(rotated?.actionParams?.dailyHelpContext, baseline?.actionParams?.dailyHelpContext);
+  assert.notEqual(rotated?.actionParams?.dailyHelpAngle, baseline?.actionParams?.dailyHelpAngle);
+});
+
+test("daily help excludes internal task and self-goal churn from user-visible thought", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.goals.push({
+    id: "self-improve", title: "Self Improve", description: "Observe logs and improve Soul",
+    progress: 0, status: "active", createdAt: now, updatedAt: now, goalFamily: "improvement",
+  });
+  ego.activeTasks = Array.from({ length: 13 }, (_, index) => ({
+    id: `internal-${index}`, title: "Subagent improvement: openclaw-soul",
+    description: "Inspect internal runtime behavior and improve the plugin.", status: "in-progress" as const,
+    createdAt: now - index * 60_000, updatedAt: now - index * 60_000, steps: [],
+    requiresWritePermission: true, resultDelivered: false, maintenanceDomain: "subagent-reliability",
+  }));
+  ego.userFacts.push({
+    id: "user-interest", category: "interest", content: "Evidence-based decision support for long-term projects",
+    confidence: 0.95, source: "explicit", firstMentionedAt: now - 60_000,
+    updatedAt: now - 60_000, timesConfirmed: 1,
+  });
+
+  const daily = detectThoughtOpportunities(context(ego)).find((item) => item.actionParams?.dailyHelp === true);
+  assert.ok(daily);
+  assert.equal(daily?.actionParams?.proactiveLane, "interest");
+  assert.doesNotMatch(String(daily?.actionParams?.dailyHelpContext), /Subagent|Self Improve/i);
+});
+
+test("rejected proactive topics rest across restarts while another lane remains available", () => {
+  const now = Date.now();
+  const ego = createDefaultEgoState();
+  ego.goals = [];
+  ego.userFacts = [{
+    id: "project", category: "project", content: "Build durable recovery checkpoints for background jobs",
+    confidence: 0.95, source: "explicit", firstMentionedAt: now - 3_600_000,
+    updatedAt: now - 3_600_000, timesConfirmed: 1,
+  }, {
+    id: "interest", category: "interest", content: "Explore practical evaluation methods for autonomous agents",
+    confidence: 0.95, source: "explicit", firstMentionedAt: now - 7_200_000,
+    updatedAt: now - 7_200_000, timesConfirmed: 1,
+  }];
+  const first = detectThoughtOpportunities(context(ego)).find((item) => item.actionParams?.dailyHelp === true);
+  assert.ok(first);
+  ego.proactiveThoughtState = { topicAttempts: [{
+    topicKey: String(first?.actionParams?.proactiveTopicKey),
+    lane: first?.actionParams?.proactiveLane as "project" | "interest",
+    subject: String(first?.actionParams?.dailyHelpContext),
+    attemptedAt: now,
+    evidenceAt: Number(first?.actionParams?.proactiveEvidenceAt),
+    outcome: "quality-rejected",
+  }] };
+
+  const afterRestart = structuredClone(ego);
+  const second = detectThoughtOpportunities(context(afterRestart)).find((item) => item.actionParams?.dailyHelp === true);
+  assert.ok(second);
+  assert.notEqual(second?.actionParams?.proactiveTopicKey, first?.actionParams?.proactiveTopicKey);
+  assert.notEqual(second?.actionParams?.proactiveLane, first?.actionParams?.proactiveLane);
+});
+
+test("a topic-local quality rejection does not throttle every proactive lane", () => {
+  const service = new ThoughtService({ thoughtFrequency: 0.35 });
+  const internals = service as unknown as {
+    updateNoProgressBackoff(actionType: string, result: string): void;
+    noProgressActionBackoff: Record<string, { count: number; until: number }>;
+  };
+  internals.updateNoProgressBackoff("proactive-check-in", "skipped-future-promise");
+  assert.equal(internals.noProgressActionBackoff["proactive-check-in"], undefined);
+  internals.updateNoProgressBackoff("proactive-check-in", "skipped-no-llm");
+  const refreshed = service as unknown as {
+    noProgressActionBackoff: Record<string, { count: number; until: number }>;
+  };
+  assert.equal(refreshed.noProgressActionBackoff["proactive-check-in"]?.count, 1);
+});
+
 test("a substantive outbound answer closes the latest question replay", () => {
   const ego = createDefaultEgoState();
   const now = Date.now();
@@ -1375,6 +1984,26 @@ test("outbound messages never become conversation replay sources", () => {
   assert.equal(opportunities.some((item) => item.triggerDetail.includes("distinctive outbound answer")), false);
 });
 
+test("simple follow-up never treats Soul's latest outbound message as a user turn", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 10 * 60 * 1000;
+  ego.memories = [{
+    id: "user-note", type: "interaction",
+    content: "Thanks, I will review the proposal later.",
+    emotion: 0, valence: "neutral", importance: 0.5, timestamp: now - 20 * 60 * 1000,
+    tags: ["conversation", "inbound"], semanticSignals: ["closure"],
+  }, {
+    id: "soul-note", type: "interaction",
+    content: "A detailed proactive report that Soul just delivered.",
+    emotion: 0, valence: "neutral", importance: 0.7, timestamp: now - 10 * 60 * 1000,
+    tags: ["conversation", "outbound", "proactive"],
+  }];
+
+  const opportunities = detectThoughtOpportunities(context(ego));
+  assert.equal(opportunities.some((item) => item.triggerDetail.includes("detailed proactive report")), false);
+});
+
 test("model-backed learning attempts prevent repeated project and challenge loops", () => {
   const ego = createDefaultEgoState();
   const now = Date.now();
@@ -1404,6 +2033,46 @@ test("model-backed learning attempts prevent repeated project and challenge loop
 
   const opportunities = detectThoughtOpportunities(context(ego));
   assert.equal(opportunities.some((item) => item.triggerDetail.includes(`User's project: "${project}`)), false);
+  assert.equal(opportunities.some((item) => item.triggerDetail.includes("User had a challenge")), false);
+});
+
+test("challenge follow-up uses the newest recent problem and a durable source id", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 3 * 60 * 60 * 1000;
+  ego.memories = [{
+    id: "older-problem", type: "interaction",
+    content: "The older batch problem failed during shutdown and lost progress.",
+    emotion: -0.2, valence: "negative", importance: 0.7,
+    timestamp: now - 2 * 24 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound"], semanticSignals: ["problem"],
+  }, {
+    id: "newer-problem", type: "interaction",
+    content: "The recent notification problem failed to preserve its delivery receipt.",
+    emotion: -0.2, valence: "negative", importance: 0.8,
+    timestamp: now - 3 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound"], semanticSignals: ["problem"],
+  }];
+
+  const followUp = detectThoughtOpportunities(context(ego)).find((item) =>
+    item.triggerDetail.includes("User had a challenge"));
+  assert.match(followUp?.triggerDetail ?? "", /recent notification problem/);
+  assert.equal(followUp?.actionParams?.conversationReplayMemoryId, "newer-problem");
+});
+
+test("stale profile challenges are not revived as fresh research", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.lastInteractionTime = now - 9 * 24 * 60 * 60 * 1000;
+  ego.memories = [{
+    id: "stale-problem", type: "interaction",
+    content: "The stale archival problem failed many weeks ago and is no longer active.",
+    emotion: -0.2, valence: "negative", importance: 0.7,
+    timestamp: now - 9 * 24 * 60 * 60 * 1000,
+    tags: ["conversation", "inbound"], semanticSignals: ["problem"],
+  }];
+
+  const opportunities = detectThoughtOpportunities(context(ego));
   assert.equal(opportunities.some((item) => item.triggerDetail.includes("User had a challenge")), false);
 });
 

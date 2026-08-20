@@ -214,6 +214,12 @@ test("baseline laboratory reads a populated snapshot without updating it", async
     now - 3 * 60 * 60 * 1000,
     ["conversation", "inbound", "typescript", "database", "problem"],
   )];
+  ego.userFacts.push({
+    id: "database-reliability", category: "project",
+    content: "Improve retry recovery for the TypeScript database worker",
+    confidence: 0.95, source: "explicit", firstMentionedAt: now - 3 * 60 * 60 * 1000,
+    updatedAt: now - 3 * 60 * 60 * 1000, timesConfirmed: 1,
+  });
   const snapshot = JSON.stringify({ version: 3, ego, createdAt: now, updatedAt: now });
   await fs.promises.writeFile(storePath, snapshot);
   try {
@@ -274,32 +280,25 @@ test("timed laboratory simulation advances a virtual day without waiting or muta
   }
 });
 
-test("a quiet virtual week permits frequent grounded help without a daily quota", async () => {
+test("a quiet virtual week rotates bounded proactive subjects across user-value lanes", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-soul-lab-week-"));
   const storePath = path.join(dir, "ego.json");
   const startTime = Date.UTC(2026, 6, 24, 0, 0, 0);
   const ego = createDefaultEgoState();
   ego.lastInteractionTime = startTime - 3 * 60 * 60 * 1000;
-  ego.memories = [
-    memory(
-      "project",
-      "The user is testing whether Soul produces useful proactive thoughts without repetition.",
-      startTime - 2 * 60 * 60 * 1000,
-      ["conversation", "inbound", "topic:soul-quality"],
-    ),
-    memory(
-      "evidence",
-      "A virtual week previously showed repeated proactive content pushes.",
-      startTime - 24 * 60 * 60 * 1000,
-      ["tool", "topic:soul-quality"],
-    ),
-    memory(
-      "checkpoint",
-      "Topic cooldown must preserve explicit user-directed execution.",
-      startTime - 48 * 60 * 60 * 1000,
-      ["learning", "topic:execution-safety"],
-    ),
-  ];
+  const subjects = [
+    ["project", "Build durable recovery checkpoints for background jobs"],
+    ["project", "Improve evidence capture for autonomous task verification"],
+    ["interest", "Evaluate practical coordination patterns for AI agents"],
+    ["interest", "Track reliable engineering news with primary sources"],
+    ["tech_stack", "Design observable TypeScript services with bounded retries"],
+    ["preference", "Prefer reversible experiments before expensive commitments"],
+  ] as const;
+  ego.userFacts = subjects.map(([category, content], index) => ({
+    id: `subject-${index}`, category, content, confidence: 0.95, source: "explicit" as const,
+    firstMentionedAt: startTime - (index + 1) * 60 * 60 * 1000,
+    updatedAt: startTime - (index + 1) * 60 * 60 * 1000, timesConfirmed: 1,
+  }));
   const snapshot = JSON.stringify({ version: 3, ego, createdAt: startTime, updatedAt: startTime });
   await fs.promises.writeFile(storePath, snapshot);
   try {
@@ -309,12 +308,35 @@ test("a quiet virtual week permits frequent grounded help without a daily quota"
       stepMinutes: 30,
       startTime,
       thoughtFrequency: 0.5,
+      proactivePortfolio: {
+        projectCockpit: true,
+        interestRadar: true,
+        curiosityCompanion: true,
+        continuityCompanion: true,
+        agendaCompanion: true,
+      },
       seed: 20260724,
     });
-    assert(result.metrics.generated >= 70);
-    assert(result.metrics.distributions.thoughtType["help-offer"] >= 70);
-    assert(result.metrics.groundedThoughtRate >= 0.95);
-    assert(result.metrics.semanticDiversity >= 0.8);
+    const proactive = result.records.filter((record) => record.actionType === "proactive-check-in");
+    const discovery = result.records.filter((record) => record.actionType === "proactive-content-push");
+    const topicKeys = proactive.map((record) =>
+      String(record.selectedOpportunity?.actionParams?.proactiveTopicKey ?? ""));
+    assert(proactive.length >= 21 && proactive.length <= 35);
+    assert(discovery.length >= 25 && discovery.length <= 32);
+    assert.equal(
+      proactive.filter((record) => record.selectedOpportunity?.actionParams?.proactiveLane === "curiosity").length,
+      7,
+    );
+    assert.equal(
+      new Set(discovery.map((record) => record.selectedOpportunity?.actionParams?.explorationLens)).size,
+      8,
+    );
+    assert(new Set(topicKeys).size >= subjects.length);
+    for (let index = 1; index < proactive.length; index += 1) {
+      const sameTopic = topicKeys[index] === topicKeys[index - 1];
+      assert.equal(sameTopic, false);
+    }
+    assert(result.metrics.groundedThoughtRate >= 0.8);
     assert(result.metrics.skipped > result.metrics.generated);
     assert.equal(await fs.promises.readFile(storePath, "utf8"), snapshot);
   } finally {
@@ -322,18 +344,22 @@ test("a quiet virtual week permits frequent grounded help without a daily quota"
   }
 });
 
-test("virtual timeline suppresses schedule-only repetition while new evidence unlocks progress", async () => {
+test("virtual timeline rests a delivered topic until genuinely new evidence arrives", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-soul-lab-episode-"));
   const storePath = path.join(dir, "ego.json");
   const startTime = Date.UTC(2026, 6, 24, 0, 0, 0);
   const ego = createDefaultEgoState();
   ego.lastInteractionTime = startTime - 3 * 60 * 60 * 1000;
-  ego.memories = [memory(
-    "user-problem",
-    "The user interaction stopped while the Soul evidence decision remained unresolved.",
-    startTime - 3 * 60 * 60 * 1000,
-    ["conversation", "inbound", "problem"],
-  )];
+  ego.memories = [{
+    ...memory(
+      "initial-evidence",
+      "A verified worker trace shows recovery loses its checkpoint after restart.",
+      startTime - 3 * 60 * 60 * 1000,
+      ["tool", "topic:recovery-checkpoint"],
+    ),
+    type: "learning",
+    evidenceKind: "tool",
+  }];
   await fs.promises.writeFile(
     storePath,
     JSON.stringify({ version: 3, ego, createdAt: startTime, updatedAt: startTime }),
@@ -346,24 +372,25 @@ test("virtual timeline suppresses schedule-only repetition while new evidence un
       startTime,
       thoughtFrequency: 0.5,
       llmGenerator: async () =>
-        "The interaction gap is caused by the unresolved Soul evidence decision.",
+        "The new verified trace changes the recovery decision by identifying checkpoint persistence as the controlling variable.",
       evidenceTimeline: [{
         atHour: 24,
         memory: {
           ...memory(
-            "tool-result",
-            "A tool result about the user interaction confirms the Soul evidence decision is still unresolved.",
+            "new-evidence",
+            "A second verified trace shows that persisting the checkpoint before restart restores recovery.",
             startTime,
-            ["tool", "problem"],
+            ["tool", "topic:recovery-checkpoint"],
           ),
+          type: "learning",
           evidenceKind: "tool",
         },
       }],
     });
     const relationshipHours = result.records
-      .filter((record) => record.thoughtType === "help-offer")
+      .filter((record) => record.actionType === "proactive-check-in")
       .map((record) => record.elapsedMinutes / 60);
-    assert.deepEqual(relationshipHours, [0, 24, 36, 48, 60, 72]);
+    assert.deepEqual(relationshipHours, [0, 24]);
     assert.equal(relationshipHours.includes(12), false);
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true });

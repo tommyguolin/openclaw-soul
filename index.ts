@@ -273,6 +273,14 @@ type PluginConfig = {
   expressionPolicy?: "legacy" | "observe" | "adaptive";
   /** Outcome-grounded motivational learning; adaptive is restricted to admitted low-risk proactive choices. */
   karmaMode?: "off" | "observe" | "shadow" | "adaptive";
+  /** Bounded user-visible proactive lanes. Both remain disabled until explicitly enabled. */
+  proactivePortfolio?: {
+    projectCockpit?: boolean;
+    interestRadar?: boolean;
+    curiosityCompanion?: boolean;
+    continuityCompanion?: boolean;
+    agendaCompanion?: boolean;
+  };
 };
 // Note: `enabled` in PluginConfig is the inner service toggle (default: true).
 // The outer `plugins.entries.soul.enabled` (in openclaw.json) controls plugin loading.
@@ -369,12 +377,26 @@ const plugin = {
     properties: {
       enabled: { type: "boolean", description: "Enable/disable soul service. Default: true" },
       autonomousActions: { type: "boolean", description: "Enable autonomous write operations (editing files, running commands). Read operations always allowed. Default: false" },
-      thoughtFrequency: { type: "number", description: "Thought frequency multiplier. Default: 1.0. Lower = more frequent (e.g. 0.2 for testing), higher = less frequent" },
+      checkIntervalMs: { type: "number", minimum: 1000, description: "Base service polling interval in milliseconds. Default: 60000" },
+      thoughtFrequency: { type: "number", description: "Thought frequency multiplier. Default: 1.0. Values below 0.5 make every poll eligible and disable empty-cycle polling backoff for accelerated testing" },
+      expressionFrequency: { type: "number", description: "User-visible proactive pacing multiplier. Default: thoughtFrequency. Values below 0.5 use a five-minute observation cadence while preserving evidence and duplicate checks" },
       shadowThoughtRate: { type: "number", minimum: 0, maximum: 1, description: "Private actionless shadow thought probability. Default: 0.1" },
       cognitionMode: { type: "string", enum: ["legacy", "observe", "shadow", "primary"], description: "Cognitive activation mode. primary routes private thoughts through Activation while preserving operational detectors and all safety gates" },
       cognitiveTemperament: { type: "string", enum: ["focused", "balanced", "expansive"], description: "Associative expansion style. balanced is the safe default; active troubleshooting always narrows automatically" },
       expressionPolicy: { type: "string", enum: ["legacy", "observe", "adaptive"], description: "Expression feedback policy. observe records feedback; adaptive adjusts expression timing/value only. Requires cognitionMode=primary" },
       karmaMode: { type: "string", enum: ["off", "observe", "shadow", "adaptive"], description: "Motivational plasticity mode. adaptive can rerank only admitted low-risk proactive choices after sufficient grounded evidence" },
+      proactivePortfolio: {
+        type: "object",
+        additionalProperties: false,
+        description: "Bounded proactive lanes for verified project updates, interest exploration, focused curiosity, continuity follow-ups, and explicit user agenda reviews.",
+        properties: {
+          projectCockpit: { type: "boolean", description: "Report a verified project change once; never send generic project pings." },
+          interestRadar: { type: "boolean", description: "Explore a distinct interest angle at most once every six hours and send only a fresh, sourced finding." },
+          curiosityCompanion: { type: "boolean", description: "Ask at most one focused, non-repeating question per day to learn what matters beyond known projects." },
+          continuityCompanion: { type: "boolean", description: "Revisit a completed problem or task once after an evidence-based delay; stop on closure or adoption." },
+          agendaCompanion: { type: "boolean", description: "Review one explicitly stated user goal, commitment, or decision at its evidence-based checkpoint." },
+        },
+      },
       llm: {
         type: "object",
         additionalProperties: true,
@@ -529,6 +551,7 @@ const plugin = {
         cognitiveTemperament: config.cognitiveTemperament ?? "balanced",
         expressionPolicy: config.expressionPolicy ?? "legacy",
         karmaMode: config.karmaMode ?? "off",
+        proactivePortfolio: config.proactivePortfolio,
         subAgentRunner,
       });
       serviceCreated = true;

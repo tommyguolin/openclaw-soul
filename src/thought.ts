@@ -61,6 +61,11 @@ function computeEngagementScore(ego: EgoState, timeSinceLastInteraction: number)
 export function shouldGenerateThought(ctx: ThoughtGenerationContext): boolean {
   const freq = ctx.thoughtFrequency ?? 1.0;
 
+  // Accelerated runs are observation/pressure tests. Every service poll may
+  // form a candidate; novelty and evidence gates decide whether it survives.
+  // A timestamp is not evidence that cognition should stop.
+  if (freq < 0.5) return true;
+
   // Absolute minimum: never think more often than every 3 minutes (scaled)
   const minInterval = 3 * 60 * 1000 * freq;
   if (ctx.timeSinceLastThought < minInterval) {

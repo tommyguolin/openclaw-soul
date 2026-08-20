@@ -58,10 +58,12 @@ import type {
   EgoNeeds,
   UserFact,
   UserPreference,
+  UserAgendaItem,
   SoulMemory,
   InteractionSemanticSignal,
   ActionType,
   ThoughtGenerationContext,
+  ProactiveThoughtLane,
 } from "./types.js";
 import type { OpenClawSearchCompat } from "./soul-search.js";
 import { isLLMErrorContent } from "./llm-errors.js";
@@ -124,6 +126,67 @@ const log = createSoulLogger("thought-service");
 const MAX_INTERACTION_MEMORY_CHARS = 2_000;
 type LLMBudgetLane = "critical" | "action" | "thought" | "shadow";
 const ACTIVE_CONVERSATION_QUIET_MS = 2 * 60 * 1000;
+
+type AgendaDraft = {
+  kind: UserAgendaItem["kind"];
+  title: string;
+  objective?: string;
+  nextStep?: string;
+  successSignal?: string;
+  timeHorizon?: string;
+  confidence: number;
+  status?: UserAgendaItem["status"];
+};
+
+function agendaKey(title: string): string {
+  return title.toLocaleLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function clipAgendaField(value: string | undefined, max: number): string | undefined {
+  const normalized = value?.replace(/\s+/g, " ").trim();
+  return normalized ? normalized.slice(0, max) : undefined;
+}
+
+function applyAgendaDrafts(
+  ego: EgoState,
+  drafts: AgendaDraft[],
+  sourceMessageId: string | undefined,
+  now: number,
+): UserAgendaItem[] {
+  const changed: UserAgendaItem[] = [];
+  for (const draft of drafts.slice(0, 3)) {
+    const title = clipAgendaField(draft.title, 240);
+    if (!title || draft.confidence < 0.8) continue;
+    const existing = (ego.agendaItems ?? []).find((item) => agendaKey(item.title) === agendaKey(title));
+    const status = draft.status ?? "active";
+    const reviewDelay = draft.kind === "decision" ? 2 * 24 * 60 * 60 * 1000 : 3 * 24 * 60 * 60 * 1000;
+    const next: UserAgendaItem = {
+      id: existing?.id ?? randomBytes(8).toString("hex"),
+      kind: draft.kind,
+      title,
+      ...(clipAgendaField(draft.objective, 500) ? { objective: clipAgendaField(draft.objective, 500) } : {}),
+      ...(clipAgendaField(draft.nextStep, 500) ? { nextStep: clipAgendaField(draft.nextStep, 500) } : {}),
+      ...(clipAgendaField(draft.successSignal, 500) ? { successSignal: clipAgendaField(draft.successSignal, 500) } : {}),
+      ...(clipAgendaField(draft.timeHorizon, 120) ? { timeHorizon: clipAgendaField(draft.timeHorizon, 120) } : {}),
+      confidence: Math.max(existing?.confidence ?? 0, Math.min(1, draft.confidence)),
+      ...(sourceMessageId ? { sourceMessageId } : existing?.sourceMessageId ? { sourceMessageId: existing.sourceMessageId } : {}),
+      status,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      ...(status === "active" ? { nextReviewAt: now + reviewDelay } : {}),
+      ...(existing?.lastReviewedAt ? { lastReviewedAt: existing.lastReviewedAt } : {}),
+    };
+    if (existing) {
+      const index = ego.agendaItems.findIndex((item) => item.id === existing.id);
+      ego.agendaItems[index] = next;
+    } else {
+      ego.agendaItems.push(next);
+      ego.agendaItems = ego.agendaItems.slice(-40);
+    }
+    changed.push(next);
+  }
+  return changed;
+}
 
 function isExplicitResolution(text: string): boolean {
   return /(?:已经|早已|昨天.*(?:连上|成功)|连接成功|可以访问|能够访问|已解决|修复好了|不再有问题|authenticated|connected successfully|works now|already (?:works|connected)|resolved|fixed)/i.test(text);
@@ -348,6 +411,14 @@ export type ThoughtServiceOptions = {
   expressionPolicy?: ExpressionPolicyMode;
   /** Outcome-grounded motivational learning. observe records choices; shadow also computes counterfactual rankings. */
   karmaMode?: KarmaMode;
+  /** Optional bounded proactive lanes. Disabled lanes never produce their candidates. */
+  proactivePortfolio?: {
+    projectCockpit?: boolean;
+    interestRadar?: boolean;
+    curiosityCompanion?: boolean;
+    continuityCompanion?: boolean;
+    agendaCompanion?: boolean;
+  };
   /** Subagent runner for autonomous task delegation (full tool chain) */
   subAgentRunner?: SubAgentRunner;
 };
@@ -401,6 +472,7 @@ export class ThoughtService {
   private expressionFeedbackStore?: ExpressionFeedbackStore;
   private expressionPolicy: ExpressionPolicyMode;
   private karmaMode: KarmaMode;
+  private proactivePortfolio: { projectCockpit: boolean; interestRadar: boolean; curiosityCompanion: boolean; continuityCompanion: boolean; agendaCompanion: boolean };
   private karmaEngine?: KarmaEngine;
   private thoughtEpisodeStore?: ThoughtEpisodeStore;
   private lastShadowThoughtAt = 0;
@@ -419,6 +491,7 @@ export class ThoughtService {
   private static readonly LLM_BUDGET_WINDOW_MS = 15 * 60 * 1000;
   private thoughtAbortController: AbortController | null = null;
   private thoughtInProgress = false;
+  private tickInProgress = false;
   private selfImprovementGoalSynced = false;
 
   constructor(options: ThoughtServiceOptions = {}) {
@@ -464,6 +537,13 @@ export class ThoughtService {
       ? options.expressionPolicy : "legacy";
     this.karmaMode = options.karmaMode === "observe" || options.karmaMode === "shadow" || options.karmaMode === "adaptive"
       ? options.karmaMode : "off";
+    this.proactivePortfolio = {
+      projectCockpit: options.proactivePortfolio?.projectCockpit === true,
+      interestRadar: options.proactivePortfolio?.interestRadar === true,
+      curiosityCompanion: options.proactivePortfolio?.curiosityCompanion === true,
+      continuityCompanion: options.proactivePortfolio?.continuityCompanion === true,
+      agendaCompanion: options.proactivePortfolio?.agendaCompanion === true,
+    };
     if (options.karmaMode && !["off", "observe", "shadow", "adaptive"].includes(options.karmaMode)) {
       log.warn(`Karma mode ${options.karmaMode} is not implemented; falling back to off`);
     }
@@ -519,6 +599,10 @@ export class ThoughtService {
     if (this.expressionFrequency !== this.thoughtFrequency) {
       log.info(`Expression frequency: ${this.expressionFrequency}x (decoupled from thought/action frequency)`);
     }
+    const enabledProactiveLanes = Object.entries(this.proactivePortfolio)
+      .filter(([, enabled]) => enabled)
+      .map(([lane]) => lane);
+    log.info(`Proactive portfolio: ${enabledProactiveLanes.join(",") || "none"}`);
 
     // Initialize LLM generator from config
     if (options.llmConfig) {
@@ -1056,27 +1140,73 @@ export class ThoughtService {
     const minimumInterval = 2 * 60 * 60 * 1000 * feedback.policy.minimumAgeMultiplier;
     const age = Date.now() - (latestOrdinaryExpression.evaluatedAt ?? latestOrdinaryExpression.createdAt);
     if (age >= minimumInterval) return opportunities;
-    const filtered = opportunities.filter((opportunity) => !(opportunity.type === "help-offer"
-      && opportunity.suggestedAction === "proactive-check-in"
-      && opportunity.actionParams?.dailyHelp === true
-      && opportunity.actionParams?.newImmediateEvidence !== true));
+    const filtered = opportunities.filter((opportunity) => {
+      if (!(opportunity.type === "help-offer"
+        && opportunity.suggestedAction === "proactive-check-in"
+        && opportunity.actionParams?.dailyHelp === true
+        && opportunity.actionParams?.newImmediateEvidence !== true)) return true;
+      const subject = typeof opportunity.actionParams?.dailyHelpContext === "string"
+        ? opportunity.actionParams.dailyHelpContext : opportunity.triggerDetail;
+      return !this.sameProactiveSubject(subject, latestOrdinaryExpression.content);
+    });
     if (filtered.length !== opportunities.length) {
-      log.info(`Adaptive pacing deferred scheduled help for ${Math.ceil((minimumInterval - age) / 60_000)}m `
+      log.info(`Adaptive pacing deferred same-topic help for ${Math.ceil((minimumInterval - age) / 60_000)}m `
         + `after unanswered outreach (multiplier=${feedback.policy.minimumAgeMultiplier.toFixed(2)})`);
     }
     return filtered;
+  }
+
+  private sameProactiveSubject(left: string, right: string): boolean {
+    const leftTokens = contentTokens(left);
+    const rightTokens = contentTokens(right);
+    if (leftTokens.length === 0 || rightTokens.length === 0) return false;
+    const overlap = leftTokens.filter((token) => rightTokens.includes(token)).length;
+    return overlap >= 4 && overlap / Math.min(leftTokens.length, rightTokens.length) >= 0.38;
+  }
+
+  private proactiveTopicRestMs(outcome: "delivered" | "quality-rejected" | "failed"): number {
+    if (outcome === "quality-rejected") return 7 * 24 * 60 * 60 * 1000;
+    if (outcome === "failed") return 6 * 60 * 60 * 1000;
+    return 72 * 60 * 60 * 1000;
+  }
+
+  private filterPersistentProactiveTopicFatigue<T extends DetectedThoughtOpportunity>(
+    opportunities: T[],
+    ego: EgoState,
+  ): T[] {
+    const attempts = ego.proactiveThoughtState?.topicAttempts ?? [];
+    if (attempts.length === 0) return opportunities;
+    const now = Date.now();
+    return opportunities.filter((opportunity) => {
+      const topicKey = typeof opportunity.actionParams?.proactiveTopicKey === "string"
+        ? opportunity.actionParams.proactiveTopicKey : "";
+      const evidenceAt = typeof opportunity.actionParams?.proactiveEvidenceAt === "number"
+        ? opportunity.actionParams.proactiveEvidenceAt : 0;
+      if (!topicKey) return true;
+      return !attempts.some((attempt) =>
+        attempt.topicKey === topicKey
+        && evidenceAt <= attempt.evidenceAt
+        && now - attempt.attemptedAt < this.proactiveTopicRestMs(attempt.outcome));
+    });
   }
 
   private isOpportunityActionReady(opportunity: DetectedThoughtOpportunity, ego: EgoState): boolean {
     const action = this.getOpportunityAction(opportunity, ego);
     if (!action || action === "none") return true;
     const noProgressBackoff = this.noProgressActionBackoff[action];
-    if (noProgressBackoff && noProgressBackoff.until > Date.now()) return false;
+    if (this.thoughtFrequency >= 0.5 && noProgressBackoff && noProgressBackoff.until > Date.now()) return false;
     return getActionCooldownState(action, this.thoughtFrequency).ready;
   }
 
   private updateNoProgressBackoff(actionType: string | undefined, result: string | undefined): void {
     if (!actionType) return;
+    const topicLocalRejection = actionType === "proactive-check-in"
+      && Boolean(result && /^skipped-/.test(result))
+      && !/^(?:skipped-(?:no-llm|llm-error|rate-limit|similar-recent|duplicate|provider-pressure))$/.test(result ?? "");
+    if (topicLocalRejection) {
+      delete this.noProgressActionBackoff[actionType];
+      return;
+    }
     const noProgress = Boolean(result && /^(skipped-|no-)|^cooldown$/.test(result));
     if (!noProgress) {
       delete this.noProgressActionBackoff[actionType];
@@ -1085,6 +1215,10 @@ export class ThoughtService {
 
     const current = this.noProgressActionBackoff[actionType] ?? { count: 0, until: 0 };
     const count = current.count + 1;
+    if (this.thoughtFrequency < 0.5) {
+      this.noProgressActionBackoff[actionType] = { count, until: 0 };
+      return;
+    }
     if (count < 2) {
       this.noProgressActionBackoff[actionType] = { count, until: 0 };
       return;
@@ -1099,9 +1233,6 @@ export class ThoughtService {
   }
 
   private noProgressBackoffMinutes(count: number): number {
-    if (this.thoughtFrequency < 0.5) {
-      return Math.min(10, [1, 2, 5, 10][Math.min(3, count - 2)] ?? 10);
-    }
     return Math.min(20, [2, 5, 10, 20][Math.min(3, count - 2)] ?? 20);
   }
 
@@ -1122,6 +1253,22 @@ export class ThoughtService {
 
     const readyOpportunities = opportunities.filter((o) => this.isOpportunityActionReady(o, ego));
     const candidates = readyOpportunities.length > 0 ? readyOpportunities : opportunities;
+    if (this.thoughtFrequency < 0.5) {
+      const discovery = candidates.find((opportunity) =>
+        this.getOpportunityAction(opportunity, ego) === "proactive-content-push");
+      const checkIn = candidates.find((opportunity) =>
+        this.getOpportunityAction(opportunity, ego) === "proactive-check-in");
+      if (discovery && checkIn) {
+        const latestVisibleAction = [...this.recentActionHistory]
+          .reverse()
+          .find((action) => action === "proactive-content-push" || action === "proactive-check-in")
+          ?? [...(ego.behaviorLog ?? [])]
+          .reverse()
+          .find((entry) => entry.actionType === "proactive-content-push"
+            || entry.actionType === "proactive-check-in")?.actionType;
+        return latestVisibleAction === "proactive-content-push" ? checkIn : discovery;
+      }
+    }
     const recentGroundedDiscovery = ego.memories.some((memory) =>
       memory.timestamp > Date.now() - 6 * 60 * 60 * 1000
       && (memory.evidenceKind === "web"
@@ -1398,6 +1545,7 @@ export class ThoughtService {
 
   private suppressRepeatedOpportunity(opportunity: DetectedThoughtOpportunity | undefined): void {
     if (!opportunity || isDiversityExemptOpportunity(opportunity)) return;
+    if (this.thoughtFrequency < 0.5) return;
     const durationMs = 2 * 60 * 60 * 1000;
     const until = Date.now() + durationMs;
     this.suppressedThoughtOpportunities.set(this.opportunityKey(opportunity), until);
@@ -1408,15 +1556,19 @@ export class ThoughtService {
   }
 
   private opportunityFamilySuppressionMs(family: string): number {
-    // Topic rest is cognitive hygiene, not throughput. Accelerated thought
-    // frequency must not make Soul obsess over the same family more often.
+    if (this.thoughtFrequency < 0.5) return 0;
     if (family === "daily-help") return 5 * 60 * 1000;
     if (family === "relationship-outreach") return 24 * 60 * 60 * 1000;
-    if (family === "proactive-content-push") return 24 * 60 * 60 * 1000;
+    if (family === "proactive-content-push") return 6 * 60 * 60 * 1000;
     return 3 * 60 * 60 * 1000;
   }
 
   private async tick(): Promise<void> {
+    if (this.tickInProgress) {
+      log.debug("Skipping overlapping service poll while the prior poll is still active");
+      return;
+    }
+    this.tickInProgress = true;
     try {
       await this.applyDecay();
       await this.runExpiryIfDue();
@@ -1447,6 +1599,8 @@ export class ThoughtService {
       await this.maybeExpressMatureThought();
     } catch (err) {
       log.error("Error in thought service tick", String(err));
+    } finally {
+      this.tickInProgress = false;
     }
   }
 
@@ -2205,6 +2359,7 @@ export class ThoughtService {
       activeGoals: ego.goals.filter((goal) => goal.status === "active"),
       contextHints: [],
       thoughtFrequency: this.thoughtFrequency,
+      proactivePortfolio: this.proactivePortfolio,
     };
     const opportunity = detectMaintenanceOpportunities(ctx)
       .find((candidate) => candidate.type === "self-improvement-monitor");
@@ -2398,6 +2553,7 @@ export class ThoughtService {
       activeGoals: ego.goals.filter((g) => g.status === "active"),
       contextHints: [],
       thoughtFrequency: this.thoughtFrequency,
+      proactivePortfolio: this.proactivePortfolio,
     };
 
     if (!shouldGenerateThought(ctx)) {
@@ -2446,8 +2602,11 @@ export class ThoughtService {
             return;
           }
           await this.waitForLLMRateLimit(signal);
-          cycleOpportunities = await this.filterAdaptiveExpressionTiming(
-            this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego),
+          cycleOpportunities = this.filterPersistentProactiveTopicFatigue(
+            await this.filterAdaptiveExpressionTiming(
+              this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego),
+            ),
+            ego,
           );
 
           // No opportunities at all — nothing worth thinking about (no conversations,
@@ -2472,16 +2631,29 @@ export class ThoughtService {
               || !this.recentThoughtTypes.includes(o.type))
             : selectionPool;
 
+          // Match the rule-based path: do topic-level filtering before asking
+          // the model to elaborate a thought. Previously the LLM path only
+          // avoided repeated *types*. A high-priority direct-message candidate
+          // could therefore repeatedly consume a cycle on the same subject,
+          // then fail the quality gate, while a novel grounded alternative was
+          // never considered.
+          const novelOpportunities = nonRepeatingOpportunities.filter(
+            (o) => isDiversityExemptOpportunity(o) || !this.isRepeatTopic(o.motivation || o.triggerDetail),
+          );
+          const candidatePool = novelOpportunities.length > 0
+            ? novelOpportunities
+            : nonRepeatingOpportunities;
+
           // Static routing only. LLM re-ranking was accurate but expensive:
           // every thought cycle could spend one model call before any real work
           // started. Keep the background worker cheap and reserve model calls
           // for execution/reporting.
-          const selectedByRouting = this.selectBestOpportunity(nonRepeatingOpportunities, ego)
+          const selectedByRouting = this.selectBestOpportunity(candidatePool, ego)
             ?? this.selectBestOpportunity(selectionPool, ego);
           // Preserve a ready relationship/continuity opportunity through all
           // diversity and execution filters. A lower-ranked research task must
           // not make Soul silently skip an available proactive conversation.
-          const directMessageOpportunity = selectionPool
+          const directMessageOpportunity = candidatePool
             .filter((opportunity) => this.getOpportunityAction(opportunity, ego) === "send-message")
             .filter((opportunity) => this.isOpportunityActionReady(opportunity, ego))
             .sort((left, right) => right.priority - left.priority)[0];
@@ -2489,16 +2661,16 @@ export class ThoughtService {
             && (!selectedByRouting || directMessageOpportunity.priority >= selectedByRouting.priority)
             ? directMessageOpportunity
             : selectedByRouting;
-          const adaptiveSelection = await this.applyKarmaAdaptiveSelection(selectionPool, selectedOpportunity, ego);
+          const adaptiveSelection = await this.applyKarmaAdaptiveSelection(candidatePool, selectedOpportunity, ego);
           selectedOpportunity = adaptiveSelection.selected ?? selectedOpportunity;
           karmaDecisionId = adaptiveSelection.decisionId;
           if (
             selectedOpportunity &&
-            selectedOpportunity !== nonRepeatingOpportunities[0] &&
+            selectedOpportunity !== candidatePool[0] &&
             this.shouldProtectExecutionOpportunity(selectedOpportunity, ego)
           ) {
             const executionAction = selectedOpportunity.suggestedAction ?? selectedOpportunity.type;
-            const staticAction = nonRepeatingOpportunities[0]?.suggestedAction ?? nonRepeatingOpportunities[0]?.type ?? "?";
+            const staticAction = candidatePool[0]?.suggestedAction ?? candidatePool[0]?.type ?? "?";
             log.info(`Execution directive protected: selected ${executionAction} over ${staticAction}`);
           }
 
@@ -2535,7 +2707,7 @@ export class ThoughtService {
               `retrying a different opportunity`,
             );
             // Try again with a different opportunity type
-            const remainingOpportunities = nonRepeatingOpportunities.filter(
+            const remainingOpportunities = candidatePool.filter(
               (o) => o.type !== selectedOpportunity?.type,
             );
             if (remainingOpportunities.length > 0) {
@@ -2598,8 +2770,11 @@ export class ThoughtService {
           await recordCycle("skipped", "aborted before opportunity detection");
           return;
         }
-        cycleOpportunities = await this.filterAdaptiveExpressionTiming(
-          this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego),
+        cycleOpportunities = this.filterPersistentProactiveTopicFatigue(
+          await this.filterAdaptiveExpressionTiming(
+            this.filterCognitionPrimaryOpportunities(detectThoughtOpportunities(ctx), ego),
+          ),
+          ego,
         );
         if (cycleOpportunities.length === 0) {
           if (this.cognitionMode !== "primary") this.applySkipBackoff("no opportunities (idle — no conversations or problems)");
@@ -2882,6 +3057,50 @@ export class ThoughtService {
     return proposalId;
   }
 
+  private async recordProactiveTopicAttempt(
+    thought: Thought,
+    actionResult: Awaited<ReturnType<typeof executeThoughtAction>>,
+  ): Promise<void> {
+    if (thought.actionType !== "proactive-check-in" && thought.actionType !== "proactive-content-push") return;
+    const topicKey = typeof thought.actionParams?.proactiveTopicKey === "string"
+      ? thought.actionParams.proactiveTopicKey : "";
+    const lane = typeof thought.actionParams?.proactiveLane === "string"
+      ? thought.actionParams.proactiveLane as ProactiveThoughtLane : undefined;
+    if (!topicKey || !lane) return;
+    const detail = typeof actionResult.result.result === "string" ? actionResult.result.result : "";
+    const delivered = actionResult.result.data?.delivered === true;
+    const transient = /^(?:cooldown|skipped-(?:no-llm|llm-error|rate-limit|similar-recent|duplicate|provider-pressure))$/i.test(detail);
+    if (!delivered && !actionResult.result.error && (transient || !/^skipped-/i.test(detail))) return;
+    const outcome = delivered
+      ? "delivered" as const
+      : actionResult.result.error ? "failed" as const : "quality-rejected" as const;
+    const evidenceAt = typeof thought.actionParams?.proactiveEvidenceAt === "number"
+      ? thought.actionParams.proactiveEvidenceAt : thought.createdAt;
+    const subject = [
+      thought.actionParams?.dailyHelpContext,
+      thought.actionParams?.continuityReviewContext,
+      thought.actionParams?.agendaTitle,
+      thought.actionParams?.decisionTitle,
+      thought.actionParams?.projectName,
+      thought.actionParams?.guidanceGoal,
+      thought.triggerDetail,
+    ].find((value): value is string => typeof value === "string" && value.trim().length > 0);
+    await updateEgoStore(this.storePath, (ego) => {
+      const attempts = ego.proactiveThoughtState?.topicAttempts ?? [];
+      const attempt = {
+        topicKey,
+        lane,
+        ...(subject ? { subject: subject.replace(/\s+/g, " ").trim().slice(0, 500) } : {}),
+        attemptedAt: Date.now(),
+        evidenceAt,
+        outcome,
+        ...(detail ? { detail: detail.slice(0, 120) } : {}),
+      };
+      ego.proactiveThoughtState = { topicAttempts: [...attempts, attempt].slice(-160) };
+      return ego;
+    });
+  }
+
   private latestSentExpression(proposals: Awaited<ReturnType<ExpressionStore["load"]>>["proposals"]) {
     return proposals
       .filter((item) => item.status === "sent"
@@ -3016,6 +3235,12 @@ export class ThoughtService {
       log.warn(`Expression outcome tracking failed for ${thought.actionType}: ${String(err)}`);
     }
 
+    try {
+      await this.recordProactiveTopicAttempt(thought, actionResult);
+    } catch (err) {
+      log.warn(`Proactive topic history update failed for ${thought.actionType}: ${String(err)}`);
+    }
+
     await this.recordKarmaOutcome(thought, actionResult, expressionProposalId);
 
     if (actionResult.result.success) {
@@ -3105,6 +3330,12 @@ export class ThoughtService {
    * (triggered by the next user message).
    */
   private applySkipBackoff(reason: string): void {
+    if (this.thoughtFrequency < 0.5) {
+      this.consecutiveSkipCount = 0;
+      log.info(`No distinct thought survived this accelerated poll: ${reason}`);
+      return;
+    }
+
     this.consecutiveSkipCount++;
 
     // Update lastThoughtTime so shouldGenerateThought's minimum interval check works.
@@ -3114,11 +3345,11 @@ export class ThoughtService {
       return e;
     }).catch(() => { /* non-critical */ });
 
-    const MAX_CONSECUTIVE_SKIPS = this.thoughtFrequency < 0.5 ? 8 : 6;
+    const MAX_CONSECUTIVE_SKIPS = 6;
     if (this.consecutiveSkipCount >= MAX_CONSECUTIVE_SKIPS) {
       // Don't fully stop — switch to a low-frequency idle interval so Soul
       // can still surface occasional thoughts during long quiet periods.
-      const IDLE_INTERVAL_MS = this.thoughtFrequency < 0.5 ? 5 * 60 * 1000 : 10 * 60 * 1000;
+      const IDLE_INTERVAL_MS = 10 * 60 * 1000;
       log.info(
         `Skipping thought — ${reason} (skip #${this.consecutiveSkipCount}, switching to idle interval ${IDLE_INTERVAL_MS / 60000}m)`,
       );
@@ -3176,9 +3407,6 @@ export class ThoughtService {
   }
 
   private skipBackoffMs(skipCount: number): number {
-    if (this.thoughtFrequency < 0.5) {
-      return Math.min(2 * 60 * 1000, Math.max(30_000, skipCount * 30_000));
-    }
     return Math.min(5 * 60 * 1000, skipCount * 60_000);
   }
 
@@ -3647,6 +3875,8 @@ export class ThoughtService {
       recentMemories: ego.memories.slice(-5),
       activeGoals: ego.goals.filter((g) => g.status === "active"),
       contextHints: [],
+      thoughtFrequency: this.thoughtFrequency,
+      proactivePortfolio: this.proactivePortfolio,
     };
 
     const opportunities = detectThoughtOpportunities(ctx);
@@ -3666,6 +3896,7 @@ export class ThoughtService {
 
     const store = await loadEgoStore(this.storePath);
     const existingFacts = store.ego.userFacts;
+    const existingAgenda = store.ego.agendaItems ?? [];
 
     if (!this.llmGenerator) {
       log.info("extractUserFacts: No LLM generator available");
@@ -3675,11 +3906,12 @@ export class ThoughtService {
       return { factsAdded: 0, facts: [], semanticSignals: [] };
     }
 
-    const prompt = this.buildUserFactExtractionPrompt(userMessage, existingFacts);
+    const prompt = this.buildUserFactExtractionPrompt(userMessage, existingFacts, existingAgenda);
 
     try {
       const response = await this.llmGenerator(prompt);
       const parsed = this.parseUserFactResponse(response) ?? [];
+      const agendaDrafts = this.parseUserAgendaResponse(response);
       const semanticSignals = this.parseSemanticSignals(response);
       const semanticTopicTags = this.parseSemanticTopicTags(response);
       const languageCode = this.parseLanguageCode(response);
@@ -3687,7 +3919,7 @@ export class ThoughtService {
         await this.persistInteractionSemanticSignals(userMessage, messageId, semanticSignals, semanticTopicTags, languageCode);
         log.info(`Interaction semantics classified: ${semanticSignals.join(",") || "none"}; topics=${semanticTopicTags.join(",") || "none"}`);
       }
-      if (parsed.length === 0) return { factsAdded: 0, facts: [], semanticSignals };
+      if (parsed.length === 0 && agendaDrafts.length === 0) return { factsAdded: 0, facts: [], semanticSignals };
 
       const newFacts: UserFact[] = [];
       for (const item of parsed) {
@@ -3738,8 +3970,9 @@ export class ThoughtService {
         }
       }
 
-      await updateEgoStore(this.storePath, (ego) => {
+      const updated = await updateEgoStore(this.storePath, (ego) => {
         ego.userFacts = allFacts;
+        applyAgendaDrafts(ego, agendaDrafts, messageId, Date.now());
         updateRelationshipProfile(ego);
         refreshUserModel(ego);
         recomputeGoalState(ego);
@@ -3766,7 +3999,9 @@ export class ThoughtService {
         return ego;
       });
 
-      log.info(`Extracted ${newFacts.length} user facts from message`);
+      const agendaUpdated = updated.agendaItems.filter((item) =>
+        agendaDrafts.some((draft) => agendaKey(draft.title) === agendaKey(item.title))).length;
+      log.info(`Extracted ${newFacts.length} user facts and updated ${agendaUpdated} agenda item(s) from message`);
       return { factsAdded: newFacts.length, facts: newFacts, semanticSignals };
     } catch (err) {
       log.warn(`User fact extraction failed: ${String(err)}`);
@@ -3793,7 +4028,7 @@ Return only one JSON object with this shape:
 semanticSignals may contain only:
 "question", "problem", "execution-directive", "topic-shift", "closure", "small-talk",
 "preference", "positive-feedback", "negative-feedback", "correction", "bad-timing",
-"already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement".
+"already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement", "outcome-report".
 
 Definitions:
 - question: the user is asking for information or an explanation
@@ -3812,6 +4047,7 @@ Definitions:
 - verification: the directive primarily asks to test or verify something
 - local-evidence: the directive requires reading local files, logs, metrics, or project state
 - self-improvement: the user explicitly asks Soul/OpenClaw to improve itself or this plugin
+- outcome-report: the user reports what happened after a plan, decision, or adopted recommendation
 
 languageCode must identify the message's language using a concise BCP-47 code such as de, pl, ar, ru, ja, ko, or zh-CN.
 Do not translate or answer the message.`;
@@ -3826,7 +4062,7 @@ Do not translate or answer the message.`;
       const allowed = new Set<InteractionSemanticSignal>([
         "question", "problem", "execution-directive", "topic-shift", "closure", "small-talk",
         "preference", "positive-feedback", "negative-feedback", "correction", "bad-timing",
-        "already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement",
+        "already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement", "outcome-report",
       ]);
       const signals = [...new Set(parsedSignals.filter((value): value is InteractionSemanticSignal =>
         typeof value === "string" && allowed.has(value as InteractionSemanticSignal),
@@ -3976,11 +4212,19 @@ Do not translate or answer the message.`;
     return result.memories;
   }
 
-  private buildUserFactExtractionPrompt(userMessage: string, existingFacts: UserFact[]): string {
+  private buildUserFactExtractionPrompt(
+    userMessage: string,
+    existingFacts: UserFact[],
+    existingAgenda: UserAgendaItem[],
+  ): string {
     const existingFactsText =
       existingFacts.length > 0
         ? existingFacts.map((f) => `[${f.category}] ${f.content}`).join("\n")
         : "none";
+    const existingAgendaText = existingAgenda.length > 0
+      ? existingAgenda.filter((item) => item.status === "active" || item.status === "paused")
+        .map((item) => `[${item.kind}/${item.status}] ${item.title}`).join("\n")
+      : "none";
 
     return `Analyze user input, extract key information worth remembering.
 
@@ -3988,6 +4232,9 @@ User input: ${userMessage}
 
 Known user information:
 ${existingFactsText}
+
+Known explicit user agenda:
+${existingAgendaText}
 
 Treat later user statements as authoritative. If the user says an earlier problem is already resolved,
 extract the current successful state and do not preserve or restate the obsolete failure as current.
@@ -4012,14 +4259,21 @@ Please extract user-specific information about themselves, such as:
 Only return truly useful information that may help in the future. Do not extract generic common sense.
 Do not turn a requested task, instruction, or one-time work target into a fact about the user.
 
+Extract agenda items only when the user explicitly states a personal/work goal,
+commitment, intended next step, or a decision they are personally considering.
+Never create an agenda item from a request for the assistant to do work, a
+question, a casual interest, or an inferred life goal. For a known agenda item,
+only mark it completed, paused, or abandoned when the user explicitly says so.
+
 Also classify the message by meaning regardless of its language. semanticSignals may contain only:
 "question", "problem", "execution-directive", "topic-shift", "closure", "small-talk",
 "preference", "positive-feedback", "negative-feedback", "correction", "bad-timing",
-"already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement".
+"already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement", "outcome-report".
 
 Return only this JSON object:
 {
   "facts": [{"category":"category","content":"specific content","confidence":0.8,"source":"explicit"}],
+  "agenda": [{"kind":"goal|commitment|decision","title":"explicit user agenda item","objective":"optional outcome","nextStep":"optional user-owned next step","successSignal":"optional observable result","timeHorizon":"optional stated timing","confidence":0.9,"status":"active|paused|completed|abandoned"}],
   "semanticSignals": ["question"],
   "topicTags": ["short-language-neutral-concept"],
   "languageCode": "BCP-47 language code of the user input"
@@ -4101,6 +4355,36 @@ If there are no new preferences, return an empty array: []`;
     }
   }
 
+  private parseUserAgendaResponse(response: string): AgendaDraft[] {
+    try {
+      let jsonStr = response.trim();
+      const codeBlockMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
+      if (codeBlockMatch) jsonStr = codeBlockMatch[1].trim();
+      const parsed = JSON.parse(jsonStr) as { agenda?: unknown };
+      if (!Array.isArray(parsed.agenda)) return [];
+      const kinds = new Set<UserAgendaItem["kind"]>(["goal", "commitment", "decision"]);
+      const statuses = new Set<UserAgendaItem["status"]>(["active", "paused", "completed", "abandoned"]);
+      return parsed.agenda
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+        .map((item) => ({
+          kind: typeof item.kind === "string" && kinds.has(item.kind as UserAgendaItem["kind"])
+            ? item.kind as UserAgendaItem["kind"] : "commitment",
+          title: typeof item.title === "string" ? item.title : "",
+          ...(typeof item.objective === "string" ? { objective: item.objective } : {}),
+          ...(typeof item.nextStep === "string" ? { nextStep: item.nextStep } : {}),
+          ...(typeof item.successSignal === "string" ? { successSignal: item.successSignal } : {}),
+          ...(typeof item.timeHorizon === "string" ? { timeHorizon: item.timeHorizon } : {}),
+          confidence: typeof item.confidence === "number" && Number.isFinite(item.confidence) ? item.confidence : 0,
+          ...(typeof item.status === "string" && statuses.has(item.status as UserAgendaItem["status"])
+            ? { status: item.status as UserAgendaItem["status"] } : {}),
+        }))
+        .filter((item) => item.title.trim().length >= 6 && item.confidence >= 0.8)
+        .slice(0, 3);
+    } catch {
+      return [];
+    }
+  }
+
   private parseSemanticSignals(response: string): InteractionSemanticSignal[] {
     try {
       let jsonStr = response.trim();
@@ -4111,7 +4395,7 @@ If there are no new preferences, return an empty array: []`;
       const allowed = new Set<InteractionSemanticSignal>([
         "question", "problem", "execution-directive", "topic-shift", "closure", "small-talk",
         "preference", "positive-feedback", "negative-feedback", "correction", "bad-timing",
-        "already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement",
+        "already-known", "adopted", "code-change", "verification", "local-evidence", "self-improvement", "outcome-report",
       ]);
       return [...new Set(parsed.semanticSignals.filter((value): value is InteractionSemanticSignal =>
         typeof value === "string" && allowed.has(value as InteractionSemanticSignal),
@@ -4194,6 +4478,35 @@ If there are no new preferences, return an empty array: []`;
       } else if (ego.relationshipProfile
         && (signals.includes("negative-feedback") || signals.includes("correction"))) {
         ego.relationshipProfile.recentEmotionalTone = "negative";
+      }
+      if (target && signals.some((signal) =>
+        ["adopted", "outcome-report", "negative-feedback", "correction", "already-known"].includes(signal))) {
+        const now = Date.now();
+        const related = [...(ego.decisionRecords ?? [])]
+          .reverse()
+          .find((record) => {
+            if (now - record.outboundAt > 14 * 24 * 60 * 60 * 1000) return false;
+            const agendaTag = `agenda-review:${record.agendaItemId}:${record.agendaRevision}`;
+            const outcomeTag = `decision-outcome-review:${record.id}`;
+            return ego.memories.some((memory) => memory.type === "interaction"
+              && memory.tags.includes("outbound")
+              && memory.timestamp >= record.outboundAt
+              && (memory.tags.includes(agendaTag) || memory.tags.includes(outcomeTag)));
+          });
+        if (related) {
+          if (signals.includes("outcome-report")) {
+            related.status = "completed";
+            related.outcomeNote = userMessage.slice(0, 1_200);
+            related.feedbackAt = now;
+          } else if (signals.includes("adopted")) {
+            related.status = "adopted";
+            related.feedbackAt = now;
+          } else {
+            related.status = "rejected";
+            related.feedbackAt = now;
+            related.outcomeNote = userMessage.slice(0, 1_200);
+          }
+        }
       }
       return ego;
     });

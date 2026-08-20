@@ -174,6 +174,31 @@ test("expression feedback keeps observations separate and no-reply neutral", asy
   assert.equal(adapted.policy.minimumAgeMultiplier > 1, true);
 });
 
+test("adaptive feedback uses only the latest inference for each proposal", async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-expression-latest-feedback-"));
+  try {
+    const filePath = path.join(dir, "feedback.json");
+    await fs.promises.writeFile(filePath, JSON.stringify({
+      version: 1,
+      updatedAt: 2,
+      policy: { minimumAgeMultiplier: 3, valueThresholdDelta: 0.2, interruptionCost: 1, samples: 99 },
+      events: [
+        { id: "old-negative", proposalId: "proposal-1", observedAt: 1,
+          inference: { label: "not-useful", confidence: 0.9 }, observations: ["explicit-negative"] },
+        { id: "new-positive", proposalId: "proposal-1", observedAt: 2,
+          inference: { label: "useful", confidence: 0.9 }, observations: ["explicit-positive"] },
+      ],
+    }), "utf8");
+
+    const policy = (await new ExpressionFeedbackStore(filePath, "adaptive").load()).policy;
+    assert.deepEqual(policy, {
+      minimumAgeMultiplier: 1, valueThresholdDelta: -0.025, interruptionCost: 0.5, samples: 1,
+    });
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("ExpressionStore repairs legacy sentinel outputs that were falsely marked sent", async () => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-expression-repair-"));
   try {

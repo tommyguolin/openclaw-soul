@@ -40,6 +40,7 @@ import type {
   SoulMemory,
   Thought,
   ThoughtGenerationContext,
+  ProactiveThoughtLane,
 } from "./types.js";
 
 export type ThoughtLabMode = "baseline" | "experiment";
@@ -56,6 +57,8 @@ export interface ThoughtLabOptions {
   startTime?: number;
   /** Production thought-frequency multiplier used by the scheduling model. */
   thoughtFrequency?: number;
+  /** Proactive lanes enabled for this virtual run. */
+  proactivePortfolio?: ThoughtGenerationContext["proactivePortfolio"];
   /** Respect deterministic production-like scheduling. Defaults to true for timed simulations. */
   respectScheduling?: boolean;
   mode?: ThoughtLabMode;
@@ -185,7 +188,8 @@ function opportunityDiversityKey(opportunity: DetectedThoughtOpportunity): strin
   return `${opportunity.suggestedAction ?? opportunity.type}|${opportunity.source}|${stableDetail}`;
 }
 
-function opportunityRestMs(opportunity: DetectedThoughtOpportunity): number {
+function opportunityRestMs(opportunity: DetectedThoughtOpportunity, thoughtFrequency = 1): number {
+  if (thoughtFrequency < 0.5) return 0;
   if (opportunity.type === "help-offer"
     && opportunity.source === "scheduled"
     && opportunity.suggestedAction === "proactive-check-in") {
@@ -194,13 +198,18 @@ function opportunityRestMs(opportunity: DetectedThoughtOpportunity): number {
   if (opportunity.type === "bond-deepen" || opportunity.suggestedAction === "proactive-check-in") {
     return 24 * 60 * 60_000;
   }
-  if (opportunity.suggestedAction === "proactive-content-push") return 24 * 60 * 60_000;
+  if (opportunity.suggestedAction === "proactive-content-push") return 6 * 60 * 60_000;
   if (opportunity.type === "memory-resurface") return 24 * 60 * 60_000;
   if (opportunity.type === "conversation-replay") return 12 * 60 * 60_000;
   return 6 * 60 * 60_000;
 }
 
-function buildContext(ego: EgoState, now: number, thoughtFrequency = 1): ThoughtGenerationContext {
+function buildContext(
+  ego: EgoState,
+  now: number,
+  thoughtFrequency = 1,
+  proactivePortfolio?: ThoughtGenerationContext["proactivePortfolio"],
+): ThoughtGenerationContext {
   return {
     ego,
     recentInteractions: ego.totalInteractions,
@@ -216,11 +225,13 @@ function buildContext(ego: EgoState, now: number, thoughtFrequency = 1): Thought
     activeGoals: ego.goals.filter((goal) => goal.status === "active"),
     contextHints: [],
     thoughtFrequency,
+    proactivePortfolio,
   };
 }
 
 function labCycleDue(ctx: ThoughtGenerationContext): boolean {
   const frequency = Math.max(0.1, Math.min(5, ctx.thoughtFrequency ?? 1));
+  if (frequency < 0.5) return true;
   if (ctx.timeSinceLastThought < 3 * 60_000 * frequency) return false;
   if (ctx.timeSinceLastInteraction < 3 * 60_000 * frequency) return false;
   if (ctx.urgentNeeds.length > 0) return ctx.timeSinceLastThought >= 5 * 60_000 * frequency;
@@ -309,7 +320,7 @@ async function generateCurrent(
   const restedOpportunities = opportunities.filter((opportunity) => {
     if (isDiversityExemptOpportunity(opportunity)) return true;
     const lastAt = lastStimulusAt.get(opportunityDiversityKey(opportunity)) ?? 0;
-    return lastAt === 0 || now - lastAt >= opportunityRestMs(opportunity);
+    return lastAt === 0 || now - lastAt >= opportunityRestMs(opportunity, ctx.thoughtFrequency);
   });
   const diverse = restedOpportunities.filter((opportunity) =>
     isDiversityExemptOpportunity(opportunity) || !recentTypes.includes(opportunity.type),
@@ -333,6 +344,11 @@ async function generateCurrent(
         .trim();
       if (generated) thought.content = generated;
     }
+    // The production executor turns this candidate into a web query and then
+    // requires sourced evidence. Baseline lab runs have no model or network, so
+    // measure the scheduled exploration attempt here instead of rejecting its
+    // pre-search placeholder as an empty private thought.
+    if (opportunity.suggestedAction === "proactive-content-push") return thought;
     if (isDiversityExemptOpportunity(opportunity)) return thought;
     const key = opportunityDiversityKey(opportunity);
     const sourceMemories = inferSourceMemories(opportunity, ctx.ego);
@@ -607,7 +623,7 @@ export async function runThoughtLab(options: ThoughtLabOptions = {}): Promise<{
       ego.memories.push({ ...event.memory, tags: [...event.memory.tags], timestamp: now });
       injectedEvidence.add(event.memory.id);
     }
-    const ctx = buildContext(ego, now, thoughtFrequency);
+    const ctx = buildContext(ego, now, thoughtFrequency, options.proactivePortfolio);
     const pathChoice: ThoughtLabPath = random() < spontaneousRate ? "spontaneous" : "current";
     const before = {
       thoughtTypes: [...recentTypes],
@@ -676,7 +692,13 @@ export async function runThoughtLab(options: ThoughtLabOptions = {}): Promise<{
       ), 0)
       : 0;
     const noveltyScore = thought ? Number((1 - maxRecentSimilarity).toFixed(4)) : 0;
-    const grounded = sourceMemories.length > 0;
+    const groundedProactiveSubject = Boolean(
+      (selected?.actionParams?.proactiveTopicKey
+        && selected.actionParams?.proactiveLane
+        && selected.actionParams.proactiveLane !== "internal")
+      || selected?.suggestedAction === "proactive-content-push",
+    );
+    const grounded = sourceMemories.length > 0 || groundedProactiveSubject;
     const disqualifyingQuality = qualityFlags.some((flag) =>
       flag === "meta-framing"
       || flag === "forced-association"
@@ -738,6 +760,28 @@ export async function runThoughtLab(options: ThoughtLabOptions = {}): Promise<{
       ego.totalThoughts += 1;
       if (action && action !== "none") {
         lastActionAt.set(action, now);
+        if (action === "proactive-check-in") {
+          const proactiveTopicKey = typeof thought.actionParams?.proactiveTopicKey === "string"
+            ? thought.actionParams.proactiveTopicKey : "";
+          const proactiveLane = typeof thought.actionParams?.proactiveLane === "string"
+            ? thought.actionParams.proactiveLane as ProactiveThoughtLane : undefined;
+          if (proactiveTopicKey && proactiveLane) {
+            const subject = typeof thought.actionParams?.dailyHelpContext === "string"
+              ? thought.actionParams.dailyHelpContext : thought.triggerDetail;
+            const evidenceAt = typeof thought.actionParams?.proactiveEvidenceAt === "number"
+              ? thought.actionParams.proactiveEvidenceAt : now;
+            ego.proactiveThoughtState = {
+              topicAttempts: [...(ego.proactiveThoughtState?.topicAttempts ?? []), {
+                topicKey: proactiveTopicKey,
+                lane: proactiveLane,
+                subject,
+                attemptedAt: now,
+                evidenceAt,
+                outcome: "delivered" as const,
+              }].slice(-160),
+            };
+          }
+        }
         ego.behaviorLog.push({
           id: `lab-${index + 1}-${action}`,
           actionType: action,
@@ -792,6 +836,14 @@ function parseCliArgs(args: string[]): CliOptions {
     else if (key === "--step-minutes") parsed.stepMinutes = Number(value);
     else if (key === "--start-time") parsed.startTime = Number(value);
     else if (key === "--thought-frequency") parsed.thoughtFrequency = Number(value);
+    else if (key === "--proactive-portfolio") {
+      const enabled = value === "all"
+        ? ["projectCockpit", "interestRadar", "curiosityCompanion", "continuityCompanion", "agendaCompanion"]
+        : value.split(",").map((item) => item.trim()).filter(Boolean);
+      const known = new Set(["projectCockpit", "interestRadar", "curiosityCompanion", "continuityCompanion", "agendaCompanion"]);
+      if (enabled.some((item) => !known.has(item))) throw new Error(`Unknown proactive portfolio lane: ${value}`);
+      parsed.proactivePortfolio = Object.fromEntries(enabled.map((item) => [item, true]));
+    }
     else if (key === "--respect-scheduling") parsed.respectScheduling = value !== "false";
     else if (key === "--mode" && (value === "baseline" || value === "experiment")) parsed.mode = value;
     else if (key === "--spontaneous-rate") parsed.spontaneousRate = Number(value);

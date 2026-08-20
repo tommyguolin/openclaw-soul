@@ -12,6 +12,7 @@ import type {
   BehaviorOutcome,
   ConversationReplayEntry,
   Goal,
+  UserDecisionRecord,
 } from "./types.js";
 import type { LLMGenerator } from "./soul-llm.js";
 import type { MessageSender } from "./soul-actions.js";
@@ -181,7 +182,7 @@ function cleanOutgoingGeneratedMessage(raw: string): string {
 export type ProactiveResponseDepth = "brief" | "standard" | "deep";
 
 export function classifyProactiveResponseDepth(thought: Thought): ProactiveResponseDepth {
-  if (thought.actionParams?.mentorGuidance === true || thought.actionType === "report-findings") return "deep";
+  if (thought.actionParams?.mentorGuidance === true || thought.actionParams?.projectCockpit === true || thought.actionType === "report-findings") return "deep";
   if (thought.actionType === "proactive-research" || thought.actionType === "proactive-content-push"
     || thought.actionParams?.dailyHelp === true
     || thought.cognitiveKind === "task-continuation"
@@ -452,6 +453,12 @@ const TEST_MODE_MIN_ACTION_COOLDOWNS_MS: Partial<Record<ActionType, number>> = {
 const lastActionTime: Record<string, number> = {};
 
 export function getActionCooldownMs(actionType: ActionType, thoughtFrequency = 1.0): number {
+  if (thoughtFrequency < 0.5 && [
+    "send-message",
+    "proactive-research",
+    "proactive-content-push",
+    "proactive-check-in",
+  ].includes(actionType)) return 0;
   const scaledCooldownMs = (ACTION_COOLDOWNS_MS[actionType] ?? 30 * 60 * 1000) * thoughtFrequency;
   const minCooldowns = thoughtFrequency < 0.5 ? TEST_MODE_MIN_ACTION_COOLDOWNS_MS : MIN_ACTION_COOLDOWNS_MS;
   return thoughtFrequency < 0.5 && TEST_MODE_MIN_ACTION_COOLDOWNS_MS[actionType] !== undefined
@@ -738,7 +745,9 @@ export function getProactiveMessageLimitReasonForMemories(
   const now = Date.now();
   const oneDayAgo = now - 24 * 60 * 60 * 1000;
   const effectiveFrequency = Math.max(0.1, Math.min(5, thoughtFrequency));
-  const minIntervalMs = PROACTIVE_MESSAGE_BASE_MIN_INTERVAL_MS * effectiveFrequency;
+  const minIntervalMs = effectiveFrequency < 0.5
+    ? 5 * 60 * 1000
+    : PROACTIVE_MESSAGE_BASE_MIN_INTERVAL_MS * effectiveFrequency;
   const recentProactive = memories
     .filter((m) => isProactiveOutboundMemory(m) && m.timestamp >= oneDayAgo)
     .sort((a, b) => b.timestamp - a.timestamp);
@@ -1816,6 +1825,26 @@ async function executeSearchWeb(
     };
   }
 
+  // Apply query deduplication before both model-only and live-web execution.
+  // Otherwise a slow model fallback can overlap the next service poll and run
+  // the same research twice before its durable memory becomes visible.
+  const normalizedQuery = query.toLowerCase().trim().slice(0, 40);
+  const now = Date.now();
+  for (const [key, timestamp] of recentSearchQueries) {
+    if (now - timestamp > SEARCH_DEDUP_MS) recentSearchQueries.delete(key);
+  }
+  const existingKey = [...recentSearchQueries.keys()].find(
+    (key) => key.startsWith(normalizedQuery.slice(0, 20)) || normalizedQuery.startsWith(key.slice(0, 20)),
+  );
+  if (existingKey) {
+    log.info(`Skipping duplicate search query: "${query}" (already searched)`);
+    return {
+      result: { type: "search-web", success: true, result: "skipped-duplicate" },
+      metricsChanged: [],
+    };
+  }
+  recentSearchQueries.set(normalizedQuery, now);
+
   // Non-time-sensitive topics: don't spend web search budget, but still produce
   // a useful result via LLM fallback (otherwise the user sees "search-web"
   // actions that do nothing).
@@ -1865,26 +1894,6 @@ Based on your existing knowledge, explain this topic completely. Be concrete and
       metricsChanged: [{ need: "growth", delta: 2, reason: "used LLM knowledge instead of web search" }],
     };
   }
-
-  // Dedup: skip if the same (or very similar) query was searched recently
-  const normalizedQuery = query.toLowerCase().trim().slice(0, 40);
-  const now = Date.now();
-  // Expire old entries
-  for (const [k, t] of recentSearchQueries) {
-    if (now - t > SEARCH_DEDUP_MS) recentSearchQueries.delete(k);
-  }
-  // Check for existing similar query (prefix match covers truncation differences)
-  const existingKey = [...recentSearchQueries.keys()].find(
-    (k) => k.startsWith(normalizedQuery.slice(0, 20)) || normalizedQuery.startsWith(k.slice(0, 20)),
-  );
-  if (existingKey) {
-    log.info(`Skipping duplicate search query: "${query}" (already searched)`);
-    return {
-      result: { type: "search-web", success: true, result: "skipped-duplicate" },
-      metricsChanged: [],
-    };
-  }
-  recentSearchQueries.set(normalizedQuery, now);
 
   const searchResults = await soulWebSearch(query, options.openclawConfig);
 
@@ -2303,6 +2312,9 @@ async function executeProactiveContentPush(
   const interests = String(thought.actionParams?.interests ?? "");
   const preferences = String(thought.actionParams?.preferences ?? "");
   const regionHint = String(thought.actionParams?.regionHint ?? "international sources");
+  const interestRadar = thought.actionParams?.interestRadar === true;
+  const explorationLens = typeof thought.actionParams?.explorationLens === "string"
+    ? thought.actionParams.explorationLens : "adjacent practical value";
 
   if (!interests || interests.length < 5) {
     return { result: { type: "proactive-content-push", success: false, result: "skipped-no-interests" }, metricsChanged: [] };
@@ -2322,8 +2334,10 @@ async function executeProactiveContentPush(
   const ideas = await generateAdjacentContentIdeas({
     llmGenerator,
     actionType: "proactive-content-push",
-    sourceLabel: "User interests",
-    sourceText: interests,
+    sourceLabel: interestRadar ? "User interests and fresh-news radar" : "User interests",
+    sourceText: interestRadar
+      ? `${interests}\nExploration lens: ${explorationLens}. Select a fresh, decision-relevant development rather than evergreen background material. The topic must be materially different from recent pushes.`
+      : interests,
     preferences: preferences || "unknown",
     regionHint,
     recentUserMessages: ego.recentUserMessages,
@@ -2367,6 +2381,7 @@ async function executeProactiveContentPush(
 Search results:
 ${resultText}
 
+${interestRadar ? "This is an interest radar. Use only a genuinely fresh development supported by the results. If freshness or factual grounding is not established, return exactly NO_FRESH_FINDING." : ""}
 Describe the interesting findings completely. Be specific — mention actual names, numbers, or concrete details. Use whatever length and structure best fit the content.`;
 
       log.info(`Content push extractPrompt resultText length: ${resultText.length}, first 200 chars: ${resultText.slice(0, 200)}`);
@@ -2379,7 +2394,14 @@ Describe the interesting findings completely. Be specific — mention actual nam
     return { result: { type: "proactive-content-push", success: true, result: "skipped-no-search-evidence" }, metricsChanged: [] };
   }
 
+  if (interestRadar && !articleUrl) {
+    return { result: { type: "proactive-content-push", success: true, result: "skipped-no-source" }, metricsChanged: [] };
+  }
+
   articleContent = articleContent.replace(/<think[\s\S]*?<\/think>/gi, "").trim();
+  if (interestRadar && /^NO_FRESH_FINDING[.!]?$/i.test(articleContent)) {
+    return { result: { type: "proactive-content-push", success: true, result: "skipped-no-fresh-finding" }, metricsChanged: [] };
+  }
   if (!articleContent || articleContent.length < 20) {
     return { result: { type: "proactive-content-push", success: false, result: "no-content" }, metricsChanged: [] };
   }
@@ -2392,8 +2414,10 @@ Describe the interesting findings completely. Be specific — mention actual nam
 **User interests**: ${interests}
 **Adjacent topic**: ${topic ?? searchQuery}
 **Why this connects**: ${bridge ?? why ?? "It is related to the user's interests."}
+**Exploration lens**: ${explorationLens}
 **What you found**: ${articleContent}
 ${articleUrl ? `**Source**: ${articleUrl}` : ""}
+${interestRadar ? "**Radar requirement**: Treat this as a fresh, sourced update. Do not claim recency beyond the supplied evidence, and include the source URL." : ""}
 
 **Relationship/personality profile**:
 ${describeRelationshipProfile(ego)}
@@ -2426,7 +2450,10 @@ Write a complete natural response sharing this find, with the same depth as the 
   if (!depthAdjusted) {
     return { result: { type: "proactive-content-push", success: true, result: "skipped-incomplete-message" }, metricsChanged: [] };
   }
-  const finalMessage = depthAdjusted;
+  let finalMessage = depthAdjusted;
+  if (interestRadar && articleUrl && !finalMessage.includes(articleUrl)) {
+    finalMessage = `${finalMessage.trim()}\n\nSource: ${articleUrl}`;
+  }
   if (finalMessage !== cleanedMessage) {
     const expandedQuality = await assessOutgoingProactiveMessageSemantically(finalMessage, ego, llmGenerator);
     if (!expandedQuality.ok) {
@@ -2452,7 +2479,7 @@ Write a complete natural response sharing this find, with the same depth as the 
     await sendMessage({ to: target, content: finalMessage, channel });
     recordSentMessage(finalMessage);
     lastActionTime["proactive-content-push"] = Date.now();
-    await recordProactiveOutboundMemory(finalMessage, ["proactive-content-push"]);
+    await recordProactiveOutboundMemory(finalMessage, ["proactive-content-push", ...(interestRadar ? ["interest-radar"] : [])]);
     log.info(`Content push sent via ${channel}: ${finalMessage.slice(0, 80)}...`);
     log.info(`Personality-guided content-push: stage=${ego.relationshipProfile?.stage ?? "new"}, archetype=${ego.personalityProfile?.archetype ?? "curious-researcher"}, topic=${topic ?? searchQuery}`);
   } catch (err) {
@@ -2484,7 +2511,7 @@ Write a complete natural response sharing this find, with the same depth as the 
       valence: "positive",
       importance: 0.5,
       timestamp: Date.now(),
-      tags: ["learning", "proactive-content-push"],
+      tags: ["learning", "proactive-content-push", ...(interestRadar ? ["interest-radar"] : [])],
       evidenceKind: "web",
       ...(articleUrl ? { evidenceSources: [articleUrl] } : {}),
     });
@@ -2546,6 +2573,7 @@ async function executeProactiveCheckIn(
     ? thought.actionParams.dailyHelpAngle : "";
   const dailyHelpSequence = typeof thought.actionParams?.dailyHelpSequence === "number"
     ? thought.actionParams.dailyHelpSequence : 0;
+  const profileDiscovery = thought.actionParams?.profileDiscovery === true;
   const newImmediateEvidence = thought.actionParams?.newImmediateEvidence === true;
   const selfConcern = ego.selfAnchor?.currentConcern ?? null;
   const selfConcernLabel = selfThemeLabel(ego.selfAnchor, selfConcern);
@@ -2554,6 +2582,37 @@ async function executeProactiveCheckIn(
     .map((theme) => theme.label)
     .join("; ");
   const mentorGuidance = thought.actionParams?.mentorGuidance === true;
+  const projectCockpit = thought.actionParams?.projectCockpit === true;
+  const continuityReview = thought.actionParams?.continuityReview === true;
+  const continuityReviewMemoryId = typeof thought.actionParams?.continuityReviewMemoryId === "string"
+    ? thought.actionParams.continuityReviewMemoryId : "";
+  const continuityReviewContext = typeof thought.actionParams?.continuityReviewContext === "string"
+    ? thought.actionParams.continuityReviewContext : "";
+  const agendaReview = thought.actionParams?.agendaReview === true;
+  const agendaItemId = typeof thought.actionParams?.agendaItemId === "string"
+    ? thought.actionParams.agendaItemId : "";
+  const agendaRevision = typeof thought.actionParams?.agendaRevision === "number"
+    ? thought.actionParams.agendaRevision : 0;
+  const agendaKind = typeof thought.actionParams?.agendaKind === "string" ? thought.actionParams.agendaKind : "";
+  const agendaTitle = typeof thought.actionParams?.agendaTitle === "string" ? thought.actionParams.agendaTitle : "";
+  const agendaObjective = typeof thought.actionParams?.agendaObjective === "string" ? thought.actionParams.agendaObjective : "";
+  const agendaNextStep = typeof thought.actionParams?.agendaNextStep === "string" ? thought.actionParams.agendaNextStep : "";
+  const agendaSuccessSignal = typeof thought.actionParams?.agendaSuccessSignal === "string" ? thought.actionParams.agendaSuccessSignal : "";
+  const agendaTimeHorizon = typeof thought.actionParams?.agendaTimeHorizon === "string" ? thought.actionParams.agendaTimeHorizon : "";
+  const agendaDecisionHistory = Array.isArray(thought.actionParams?.agendaDecisionHistory)
+    ? thought.actionParams.agendaDecisionHistory.filter((item): item is string => typeof item === "string").slice(0, 3)
+    : [];
+  const decisionOutcomeReview = thought.actionParams?.decisionOutcomeReview === true;
+  const decisionRecordId = typeof thought.actionParams?.decisionRecordId === "string"
+    ? thought.actionParams.decisionRecordId : "";
+  const decisionTitle = typeof thought.actionParams?.decisionTitle === "string" ? thought.actionParams.decisionTitle : "";
+  const decisionRecommendation = typeof thought.actionParams?.decisionRecommendation === "string"
+    ? thought.actionParams.decisionRecommendation : "";
+  const decisionExpectedSignal = typeof thought.actionParams?.decisionExpectedSignal === "string"
+    ? thought.actionParams.decisionExpectedSignal : "";
+  const projectName = typeof thought.actionParams?.projectName === "string" ? thought.actionParams.projectName : "";
+  const projectFiles = typeof thought.actionParams?.projectFiles === "string" ? thought.actionParams.projectFiles : "";
+  const projectVerification = typeof thought.actionParams?.projectVerification === "string" ? thought.actionParams.projectVerification : "";
   const guidanceGoal = typeof thought.actionParams?.guidanceGoal === "string" ? thought.actionParams.guidanceGoal : "";
   const guidanceEvidence = Array.isArray(thought.actionParams?.guidanceEvidence)
     ? thought.actionParams.guidanceEvidence.filter((item): item is string => typeof item === "string").slice(0, 4)
@@ -2574,6 +2633,7 @@ async function executeProactiveCheckIn(
 
 **Reason for check-in**: ${thought.motivation || thought.triggerDetail}
 ${dailyHelp ? `**Today's proactive help sequence**: ${dailyHelpSequence} (an opportunity, never a quota)\n**Selected help focus**: ${dailyHelpKind}: ${dailyHelpContext}\n**Required distinct angle**: ${dailyHelpAngle}` : ""}
+${profileDiscovery ? `**Focused curiosity mode**: The selected focus is the exact question to ask. Ask only that one question in a warm, natural way. Do not claim an observation you do not have, do not turn it into a questionnaire, and do not mention memory, profiling, personalization, or data collection.` : ""}
 **What you know about the user**: ${userFacts}
 **Recent conversation snippets**: ${recentInteractions || "none"}
 **Your current needs**: ${needsSummary}
@@ -2587,13 +2647,26 @@ ${mentorGuidance ? `**Longitudinal guidance target**: ${guidanceGoal}
 ${longitudinalUserModel}
 
 This is a calibrated guidance opportunity, not a diagnosis. Explain which observations support the inference, distinguish facts from interpretation, name one consequential tradeoff, recommend one reversible next action, and state what evidence would make you revise the recommendation. Do not claim authority over the user's life or imply that the user must follow it.` : ""}
+${projectCockpit ? `**Project cockpit evidence**: project=${projectName}; changed files=${projectFiles}; verification commands=${projectVerification}
+
+This is a verified project status, not a generic check-in. State what changed, why it matters to the user, what verification was actually run, and the next unresolved decision or risk. Do not claim that a verification command passed unless that is present in the supplied evidence.` : ""}
+${continuityReview ? `**Continuity review context**: ${continuityReviewContext}
+
+This is a one-time follow-up after Soul previously responded to a concrete problem or directive. Do not imply that the user failed to act or that the issue remains unresolved. Lead with the specific outcome, decision, or observable check that would determine what help is useful next. Ask at most one focused question, and pair it with one concrete way Soul can help once the answer is known. If the supplied context does not support a decision-changing follow-up, output NO_MESSAGE.` : ""}
+${agendaReview ? `**Explicit user agenda checkpoint**: kind=${agendaKind}; title=${agendaTitle}; objective=${agendaObjective}; next step=${agendaNextStep}; success signal=${agendaSuccessSignal}; time horizon=${agendaTimeHorizon}
+${agendaDecisionHistory.length > 0 ? `**Prior observed decision outcomes**: ${agendaDecisionHistory.join(" | ")}` : ""}
+
+This item came from an explicit user statement, not an inferred personality or life plan. Help the user review one observable checkpoint, uncertainty, or tradeoff. Recommend one small, user-owned next action or decision rule. Do not invent a deadline, progress, or completion. Ask at most one focused question only if the answer is necessary to choose the next action; otherwise make the recommendation directly. If this evidence does not support a useful checkpoint, output NO_MESSAGE.` : ""}
+${decisionOutcomeReview ? `**Adopted decision review**: title=${decisionTitle}; prior recommendation=${decisionRecommendation}; expected signal=${decisionExpectedSignal}
+
+The user explicitly adopted this decision. Ask one concise, outcome-focused question that compares the expected signal with what actually happened. Do not assume success or failure. State how the answer would change the next recommendation. If no concrete signal can be checked, output NO_MESSAGE.` : ""}
 
 ${langInstruction}
 
 Write a proactive message that is useful on receipt. Requirements:
 ${proactiveDepthInstruction(depth)}
-1. Reference the selected project, goal, finding, or recent topic specifically
-2. Lead with one concrete observation, judgment, warning, recommendation, or immediately actionable next step
+1. Reference the selected project, goal, finding, recent topic, or focused curiosity question specifically
+2. Lead with one concrete observation, judgment, warning, recommendation, or immediately actionable next step; in focused curiosity mode, lead directly with the supplied question instead
 3. Do not merely ask how it is going; do not make relationship maintenance the main content
 4. Do not invent completed work, measurements, local evidence, or facts
 5. Don't ask permission or offer menus
@@ -2601,7 +2674,7 @@ ${proactiveDepthInstruction(depth)}
 7. Write in the user's language
 8. When the focus is a goal, decision, or ongoing project, act like a thoughtful mentor: state the consequential tradeoff, recommend one direction, give the reason, and name one concrete next action or decision checkpoint
 9. Distinguish observed facts from inference. Name the evidence that would change the recommendation
-10. If there is no decision-changing information beyond previous outreach, output NO_MESSAGE instead of filling a schedule
+10. If there is no decision-changing information beyond previous outreach, output NO_MESSAGE instead of filling a schedule; a new focused curiosity question is itself useful only when it has not been asked recently
 11. For longitudinal guidance, never reduce a person to a personality label; use patterns only as tentative evidence and preserve the user's agency
 
 Output only the user-facing message. Do not explain the generation process, but do explain the substance and reasoning as fully as the selected depth warrants.`;
@@ -2669,7 +2742,46 @@ Output only the user-facing message. Do not explain the generation process, but 
     await sendMessage({ to: target, content: messageContent, channel });
     recordSentMessage(messageContent);
     lastActionTime["proactive-check-in"] = Date.now();
-    await recordProactiveOutboundMemory(messageContent, ["proactive-check-in"]);
+    await recordProactiveOutboundMemory(messageContent, [
+      "proactive-check-in",
+      ...(projectCockpit ? ["project-cockpit"] : []),
+      ...(continuityReview && continuityReviewMemoryId ? [`continuity-review:${continuityReviewMemoryId}`] : []),
+      ...(agendaReview && agendaItemId && agendaRevision ? [`agenda-review:${agendaItemId}:${agendaRevision}`] : []),
+      ...(decisionOutcomeReview && decisionRecordId ? [`decision-outcome-review:${decisionRecordId}`] : []),
+    ]);
+    if ((agendaReview && agendaItemId) || (decisionOutcomeReview && decisionRecordId)) {
+      await updateEgoStore(resolveEgoStorePath(), (current) => {
+        const now = Date.now();
+        if (agendaReview && agendaItemId) {
+          const item = current.agendaItems?.find((entry) => entry.id === agendaItemId);
+          if (item) item.lastReviewedAt = now;
+          if (agendaKind === "decision" && agendaRevision) {
+            const existing = current.decisionRecords?.find((record) =>
+              record.agendaItemId === agendaItemId && record.agendaRevision === agendaRevision);
+            if (!existing) {
+              const record: UserDecisionRecord = {
+                id: randomBytes(8).toString("hex"),
+                agendaItemId,
+                agendaRevision,
+                title: agendaTitle || item?.title || "User decision",
+                recommendation: messageContent.slice(0, 2400),
+                evidenceSummary: [agendaObjective, agendaNextStep, agendaSuccessSignal].filter(Boolean),
+                ...(agendaSuccessSignal ? { expectedSignal: agendaSuccessSignal } : {}),
+                status: "proposed",
+                createdAt: now,
+                outboundAt: now,
+              };
+              current.decisionRecords = [...(current.decisionRecords ?? []), record].slice(-80);
+            }
+          }
+        }
+        if (decisionOutcomeReview && decisionRecordId) {
+          const record = current.decisionRecords?.find((entry) => entry.id === decisionRecordId);
+          if (record) record.outcomeReviewedAt = now;
+        }
+        return current;
+      });
+    }
     log.info(`Proactive check-in sent via ${channel}: ${messageContent.slice(0, 80)}...`);
   } catch (err) {
     return { result: { type: "proactive-check-in", success: false, error: String(err) }, metricsChanged: [] };

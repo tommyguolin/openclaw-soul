@@ -12,6 +12,7 @@ import type {
   Fear,
   UserFact,
   UserPreference,
+  UserAgendaItem,
   EgoNeeds,
   SoulMemory,
   PersonalityProfile,
@@ -193,6 +194,9 @@ export function createDefaultEgoState(): EgoState {
     memories: [],
     userFacts: [],
     userPreferences: [],
+    agendaItems: [],
+    decisionRecords: [],
+    proactiveThoughtState: { topicAttempts: [] },
     userModel: {
       patterns: [],
       guidanceHistory: [],
@@ -283,6 +287,8 @@ function mergeWithDefaultsV2(loaded: Partial<EgoState>): EgoState {
     "memories",
     "userFacts",
     "userPreferences",
+    "agendaItems",
+    "decisionRecords",
     "behaviorLog",
     "conversationReplayState",
     "awakeningThoughts",
@@ -311,6 +317,14 @@ function mergeWithDefaultsV2(loaded: Partial<EgoState>): EgoState {
       ...loaded.userModel,
       patterns: loaded.userModel.patterns ?? [],
       guidanceHistory: loaded.userModel.guidanceHistory ?? [],
+    };
+  }
+
+  if (loaded.proactiveThoughtState) {
+    result.proactiveThoughtState = {
+      topicAttempts: Array.isArray(loaded.proactiveThoughtState.topicAttempts)
+        ? loaded.proactiveThoughtState.topicAttempts.slice(-160)
+        : [],
     };
   }
 

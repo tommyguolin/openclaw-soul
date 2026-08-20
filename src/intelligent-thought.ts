@@ -23,7 +23,6 @@ import { buildGoalPath, selectPrimaryGoal } from "./goal-system.js";
 import { describePersonalityProfile, describeRelationshipProfile } from "./relationship-profile.js";
 import { searchExternalMemories, formatMemoryContext } from "./openclaw-memory.js";
 import { contentTokens } from "./thought-emergence.js";
-import { selfThemeLabel } from "./self-awareness.js";
 
 const log = createSoulLogger("intelligent-thought");
 
@@ -559,6 +558,35 @@ function isDeprioritizedTopicPreference(text: string): boolean {
   return /不再|不用|不需要|别再|少提|停止|暂停|过时|no longer|not interested|deprioriti[sz]e|avoid|stop|less/i.test(text);
 }
 
+function externalDiscoveryTopic(category: string, content: string): string {
+  let topic = content.replace(/\s+/g, " ").trim();
+  if (category === "project") {
+    topic = topic
+      .replace(/\s+(?:project\s+)?located\s+in\s+.*$/i, "")
+      .replace(/\s+(?:two-phase\s+)?acceptance\s+test\b.*$/i, "")
+      .trim();
+  }
+  if (/\b(?:restart command|gateway restart|workspace-specific operational|TOOLS\.md|canonical restart|exact working command|after code changes)\b/i.test(topic)) {
+    return "";
+  }
+  if (/(?:^|\s)[A-Za-z]:[\\/]|(?:^|\s)\/(?:mnt\/)?[A-Za-z0-9_.-]+\//.test(topic)) return "";
+  return topic.length >= 3 ? topic : "";
+}
+
+function learnableUserTopic(category: string, content: string): string {
+  if (category === "project" && /\b(?:located\s+in|acceptance\s+test|restart command|gateway restart|working self-restart|canonical restart)\b/i.test(content)) {
+    return "";
+  }
+  return externalDiscoveryTopic(category, content);
+}
+
+function adjacentDiscoveryTopics(topic: string): string[] {
+  if (/\b(?:openclaw-soul|soul autopilot)\b/i.test(topic)) {
+    return ["AI companion reliability, personalization, and autonomous agent evaluation"];
+  }
+  return [];
+}
+
 function buildTopicFocusProfile(ego: EgoState): TopicFocusProfile {
   const topicPrefs = [...(ego.userPreferences ?? []).filter((preference) => preference.validity !== "superseded")]
     .filter((p) => p.aspect === "topic_preference" && p.confidence >= 0.4)
@@ -692,8 +720,35 @@ function analyzeDesires(desires: Desire[]): DetectedThoughtOpportunity[] {
   return opportunities;
 }
 
-const DAILY_HELP_BASELINE_INTERVAL_MS = 2 * 60 * 60 * 1000;
-const DAILY_HELP_TOPIC_REST_MS = 6 * 60 * 60 * 1000;
+const DAILY_HELP_BASELINE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const DAILY_HELP_TOPIC_REST_MS = 24 * 60 * 60 * 1000;
+const DAILY_HELP_REJECTED_TOPIC_REST_MS = 3 * 24 * 60 * 60 * 1000;
+const DAILY_HELP_FAILED_TOPIC_REST_MS = 6 * 60 * 60 * 1000;
+const DAILY_HELP_RECENT_TOPIC_MAX_AGE_MS = 36 * 60 * 60 * 1000;
+const PROJECT_COCKPIT_EVIDENCE_WINDOW_MS = 48 * 60 * 60 * 1000;
+const INTEREST_RADAR_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const CURIOSITY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const CURIOSITY_TOPIC_REST_MS = 14 * 24 * 60 * 60 * 1000;
+const CONTINUITY_REVIEW_MIN_AGE_MS = 18 * 60 * 60 * 1000;
+const CONTINUITY_REVIEW_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const CONTINUITY_REVIEW_TAG_PREFIX = "continuity-review:";
+const AGENDA_REVIEW_TAG_PREFIX = "agenda-review:";
+const DECISION_OUTCOME_REVIEW_DELAY_MS = 3 * 24 * 60 * 60 * 1000;
+const DECISION_OUTCOME_TAG_PREFIX = "decision-outcome-review:";
+const EXPLORATION_LENSES = [
+  "new technical capability",
+  "workflow leverage and automation",
+  "failure mode and risk",
+  "adjacent discipline or analogy",
+  "human factors and behavior",
+  "market, policy, or ecosystem change",
+  "creative application",
+  "long-horizon consequence",
+];
+
+function proactiveObservationIntervalMs(ctx: ThoughtGenerationContext, normalIntervalMs: number): number {
+  return (ctx.thoughtFrequency ?? 1) < 0.5 ? 5 * 60 * 1000 : normalIntervalMs;
+}
 
 function proactiveTopicAlreadyCovered(candidate: string, previous: string): boolean {
   const commits = (text: string) => new Set(text.toLocaleLowerCase().match(/\b[0-9a-f]{7,40}\b/g) ?? []);
@@ -709,6 +764,51 @@ function proactiveTopicAlreadyCovered(candidate: string, previous: string): bool
   return shared >= 4 && shared / Math.min(left.size, right.size) >= 0.46;
 }
 
+type DailyHelpCandidate = {
+  kind: string;
+  lane: import("./types.js").ProactiveThoughtLane;
+  content: string;
+  topicKey: string;
+  updatedAt: number;
+  immediate: boolean;
+};
+
+function proactiveTopicKey(content: string): string {
+  const normalized = content.replace(/\s+/g, " ").trim().toLocaleLowerCase();
+  const tokens = contentTokens(normalized).slice(0, 12).sort();
+  return tokens.length > 0 ? tokens.join("|") : normalized.slice(0, 120);
+}
+
+function deduplicateDailyHelpCandidates(candidates: DailyHelpCandidate[]): DailyHelpCandidate[] {
+  const selected: DailyHelpCandidate[] = [];
+  for (const candidate of [...candidates].sort((left, right) => right.updatedAt - left.updatedAt)) {
+    const duplicate = selected.some((existing) =>
+      existing.topicKey === candidate.topicKey
+      || proactiveTopicAlreadyCovered(candidate.content, existing.content));
+    if (!duplicate) selected.push(candidate);
+  }
+  return selected;
+}
+
+function proactiveAttemptRestMs(outcome: "delivered" | "quality-rejected" | "failed"): number {
+  if (outcome === "quality-rejected") return DAILY_HELP_REJECTED_TOPIC_REST_MS;
+  if (outcome === "failed") return DAILY_HELP_FAILED_TOPIC_REST_MS;
+  return DAILY_HELP_TOPIC_REST_MS;
+}
+
+function topicAttemptBlocksCandidate(candidate: DailyHelpCandidate, ego: EgoState, now: number): boolean {
+  return (ego.proactiveThoughtState?.topicAttempts ?? []).some((attempt) => {
+    if (candidate.updatedAt > attempt.evidenceAt) return false;
+    const restMs = candidate.lane === "curiosity"
+      ? CURIOSITY_TOPIC_REST_MS
+      : proactiveAttemptRestMs(attempt.outcome);
+    if (now - attempt.attemptedAt >= restMs) return false;
+    if (attempt.topicKey === candidate.topicKey) return true;
+    return Boolean(attempt.subject
+      && proactiveTopicAlreadyCovered(candidate.content, attempt.subject));
+  });
+}
+
 function localDateKey(timestamp: number): string {
   const date = new Date(timestamp);
   return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
@@ -717,22 +817,30 @@ function localDateKey(timestamp: number): string {
 function deliveredProactiveHelpState(
   ego: EgoState,
   now: number,
-): { countToday: number; totalCount: number; latestAt: number } {
+): { countToday: number; totalCount: number; attemptCount: number; latestAt: number } {
   const today = localDateKey(now);
   const memoryDeliveries = (ego.memories ?? [])
     .filter((memory) => memory.type === "interaction"
       && memory.tags.includes("outbound")
-      && memory.tags.includes("proactive"));
+      && memory.tags.includes("proactive")
+      && memory.tags.includes("proactive-check-in"));
   // The lab records successful actions without synthesizing outbound memories.
   // Keeping this fallback also makes legacy stores useful during migration.
   const behaviorDeliveries = (ego.behaviorLog ?? [])
     .filter((entry) => entry.actionType === "proactive-check-in" && entry.outcome === "success");
+  // A rejected candidate is not a delivery, so it must not satisfy the
+  // outreach contract. It is still an attempted angle: counting it for
+  // rotation prevents a quality gate from repeatedly seeing the same stale
+  // context and rejecting it forever.
+  const behaviorAttempts = (ego.behaviorLog ?? [])
+    .filter((entry) => entry.actionType === "proactive-check-in");
   const memoryCount = memoryDeliveries.filter((memory) => localDateKey(memory.timestamp) === today).length;
   const behaviorCount = behaviorDeliveries.filter((entry) => localDateKey(entry.timestamp) === today).length;
   return {
     // A real delivery can appear in both stores, so never add the two counts.
     countToday: Math.max(memoryCount, behaviorCount),
     totalCount: Math.max(memoryDeliveries.length, behaviorDeliveries.length),
+    attemptCount: behaviorAttempts.length,
     latestAt: Math.max(
       ...memoryDeliveries.map((memory) => memory.timestamp),
       ...behaviorDeliveries.map((entry) => entry.timestamp),
@@ -741,63 +849,77 @@ function deliveredProactiveHelpState(
   };
 }
 
-function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedThoughtOpportunity | undefined {
+const CURIOSITY_PROMPTS = [
+  "What result would make this week feel meaningfully better, even if everything else stayed unfinished?",
+  "Which recurring task currently consumes more attention than the value it creates?",
+  "What are you trying to learn well enough to use, rather than merely understand?",
+  "Which decision are you postponing because the real tradeoff is still unclear?",
+  "What part of your day gives you energy, and what part reliably drains it?",
+  "What long-term direction matters to you but rarely gets protected on the calendar?",
+  "Which useful habit works when life is calm but disappears when work gets busy?",
+  "What kind of problem do people most often rely on you to solve?",
+  "What have you changed your mind about recently, and what evidence changed it?",
+  "Which relationship or community would you like to invest in more deliberately?",
+  "What do you enjoy enough that it deserves time without needing to be productive?",
+  "If one constraint disappeared for a month, what would you explore first?",
+  "Which standard do you hold yourself to that may no longer be worth its cost?",
+  "What future risk is easy to ignore now but expensive to discover late?",
+];
+
+function buildDailyHelpOpportunity(
+  ego: EgoState,
+  now = Date.now(),
+  curiosityEnabled = false,
+  baselineIntervalMs = DAILY_HELP_BASELINE_INTERVAL_MS,
+  curiosityIntervalMs = CURIOSITY_INTERVAL_MS,
+): DetectedThoughtOpportunity | undefined {
   const delivery = deliveredProactiveHelpState(ego, now);
 
-  const candidates: Array<{ kind: string; content: string; updatedAt: number; immediate: boolean }> = [];
-  for (const task of ego.activeTasks ?? []) {
-    if (task.status !== "in-progress" && task.status !== "awaiting-restart") continue;
+  const candidates: DailyHelpCandidate[] = [];
+  for (const fact of activeUserFacts(ego)) {
+    if (!["project", "interest", "tech_stack", "preference"].includes(fact.category)) continue;
+    const lane = fact.category === "project"
+      ? "project"
+      : fact.category === "preference" ? "user-preference" : "interest";
     candidates.push({
-      kind: "unfinished task",
-      content: `${task.title}: ${task.description}`,
-      updatedAt: task.updatedAt ?? task.createdAt,
-      immediate: true,
-    });
-  }
-  for (const goal of ego.goals ?? []) {
-    if (goal.status !== "active") continue;
-    candidates.push({
-      kind: "active goal",
-      content: `${goal.title}: ${goal.description}`,
-      updatedAt: goal.updatedAt,
+      kind: `user ${fact.category}`,
+      lane,
+      content: fact.content,
+      topicKey: proactiveTopicKey(fact.content),
+      updatedAt: fact.updatedAt,
       immediate: false,
     });
   }
-  for (const fact of activeUserFacts(ego)) {
-    if (!["project", "interest", "tech_stack", "preference"].includes(fact.category)) continue;
-    candidates.push({ kind: `user ${fact.category}`, content: fact.content, updatedAt: fact.updatedAt, immediate: false });
+  if (curiosityEnabled) {
+    const latestCuriosityAt = Math.max(
+      ...(ego.proactiveThoughtState?.topicAttempts ?? [])
+        .filter((attempt) => attempt.lane === "curiosity")
+        .map((attempt) => attempt.attemptedAt),
+      0,
+    );
+    if (now - latestCuriosityAt >= curiosityIntervalMs) {
+      for (const prompt of CURIOSITY_PROMPTS) {
+        candidates.push({
+          kind: "focused curiosity",
+          lane: "curiosity",
+          content: prompt,
+          topicKey: `curiosity:${proactiveTopicKey(prompt)}`,
+          updatedAt: 0,
+          immediate: false,
+        });
+      }
+    }
   }
   for (const memory of ego.memories ?? []) {
     if (!isGroundedLearning(memory)) continue;
-    candidates.push({ kind: "grounded finding", content: memory.content, updatedAt: memory.timestamp, immediate: true });
-  }
-  // A grounded self-model concern can surface when it adds user value instead
-  // of pretending that polling frequency or a stored label is felt experience.
-  // It is one candidate among many and still must clear the same cooldown/
-  // anti-spam/quality gates, so it never becomes a quota or spam.
-  const anchor = ego.selfAnchor;
-  if (anchor && anchor.currentConcern) {
-    const caringThemes = (anchor.identitySummaryWeighted ?? [])
-      .slice(0, 3)
-      .map((theme) => theme.label)
-      .join("; ");
-    const reflected = anchor.reflectionCount ?? 0;
-    const concernLabel = selfThemeLabel(anchor, anchor.currentConcern);
-    if (concernLabel) {
-      // This candidate's text is itself user-visible: it becomes the seed of a
-      // proactive/mentor message. Keep it natural and editable rather than a
-      // system metric dump. The honesty boundary is preserved - it names the
-      // evidence-backed label and marks grounded reflections as patterns, not
-      // proof of felt experience.
-      candidates.push({
-        kind: "self-anchor concern",
-        content: reflected > 0
-          ? `One thing keeps coming back up: ${concernLabel}${caringThemes ? `, alongside ${caringThemes}.` : "."} Our recent thoughts on this have been grounded in ${reflected} reflection(s), not guesswork - it is the thread I would guide your attention toward next.`
-          : `One thing keeps coming back up: ${concernLabel}${caringThemes ? `, alongside ${caringThemes}.` : "."} It is a pattern worth keeping in view even before it has fully crystallized.`,
-        updatedAt: anchor.concernUpdatedAt ?? anchor.lastReflectionAt ?? now,
-        immediate: false,
-      });
-    }
+    candidates.push({
+      kind: "grounded finding",
+      lane: "grounded-finding",
+      content: memory.content,
+      topicKey: proactiveTopicKey(memory.content),
+      updatedAt: memory.timestamp,
+      immediate: true,
+    });
   }
   const latestInbound = [...(ego.memories ?? [])]
     .filter((memory) => memory.type === "interaction" && memory.tags.includes("inbound"))
@@ -805,10 +927,17 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
   // Only the current conversational turn is eligible. Older questions should
   // not resurface after a topic shift, and an explicit directive belongs to the
   // execution lane rather than becoming advice about doing the requested work.
-  if (latestInbound && !latestInbound.semanticSignals?.includes("execution-directive")) {
+  const latestSignals = latestInbound?.semanticSignals ?? [];
+  if (latestInbound
+    && now - latestInbound.timestamp <= DAILY_HELP_RECENT_TOPIC_MAX_AGE_MS
+    && !latestSignals.some((signal) => signal === "question" || signal === "problem"
+      || signal === "execution-directive" || signal === "closure" || signal === "small-talk")
+    && !hasSubstantiveOutboundAnswerAfter(ego, latestInbound)) {
     candidates.push({
       kind: "recent user topic",
+      lane: "recent-topic",
       content: latestInbound.content,
+      topicKey: proactiveTopicKey(latestInbound.content),
       updatedAt: latestInbound.timestamp,
       immediate: false,
     });
@@ -819,7 +948,7 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
     && memory.tags.includes("outbound")
     && memory.tags.includes("proactive")
     && now - memory.timestamp <= DAILY_HELP_TOPIC_REST_MS);
-  const usable = candidates
+  const usable = deduplicateDailyHelpCandidates(candidates)
     .filter((candidate) => candidate.content.replace(/\s+/g, " ").trim().length >= 12)
     .filter((candidate) => {
       const hasNewEvidence = candidate.immediate && candidate.updatedAt > delivery.latestAt;
@@ -827,24 +956,33 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
       return !recentProactiveTopics.some((memory) =>
         proactiveTopicAlreadyCovered(candidate.content, memory.content));
     })
-    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .filter((candidate) => !topicAttemptBlocksCandidate(candidate, ego, now))
     .slice(0, 14);
   if (usable.length === 0) return undefined;
   const newImmediateEvidence = usable.some((candidate) =>
     candidate.immediate && candidate.updatedAt > delivery.latestAt);
   if (!newImmediateEvidence
     && delivery.latestAt > 0
-    && now - delivery.latestAt < DAILY_HELP_BASELINE_INTERVAL_MS) {
+    && now - delivery.latestAt < baselineIntervalMs) {
     return undefined;
   }
 
-  // Rotate the focus by local calendar day so a stable profile still produces
-  // a different useful angle instead of seven versions of the same check-in.
-  const localDay = new Date(now).getFullYear() * 400
-    + (new Date(now).getMonth() + 1) * 32
-    + new Date(now).getDate();
-  const rotationIndex = delivery.totalCount;
-  const focus = usable[(localDay + rotationIndex) % usable.length];
+  // Prefer the least recently attempted user-value lane, then the freshest
+  // evidence inside that lane. This creates durable cross-domain attention
+  // instead of changing an array index while revisiting the same subject.
+  const laneLastAttempt = new Map<string, number>();
+  for (const attempt of ego.proactiveThoughtState?.topicAttempts ?? []) {
+    laneLastAttempt.set(attempt.lane, Math.max(laneLastAttempt.get(attempt.lane) ?? 0, attempt.attemptedAt));
+  }
+  usable.sort((left, right) =>
+    (laneLastAttempt.get(left.lane) ?? 0) - (laneLastAttempt.get(right.lane) ?? 0)
+    || right.updatedAt - left.updatedAt);
+  const rotationIndex = Math.max(
+    delivery.totalCount,
+    delivery.attemptCount,
+    ego.proactiveThoughtState?.topicAttempts.length ?? 0,
+  );
+  const focus = usable[0];
   const focusText = focus.content.replace(/\s+/g, " ").trim().slice(0, 420);
   const sequence = delivery.countToday + 1;
   const helpAngles = [
@@ -893,8 +1031,200 @@ function buildDailyHelpOpportunity(ego: EgoState, now = Date.now()): DetectedTho
       dailyHelpKind: focus.kind,
       dailyHelpContext: focusText,
       dailyHelpAngle: helpAngle,
+      profileDiscovery: focus.lane === "curiosity",
+      proactiveLane: focus.lane,
+      proactiveTopicKey: focus.topicKey,
+      proactiveEvidenceAt: focus.updatedAt,
     },
   };
+}
+
+function buildProjectCockpitOpportunity(ego: EgoState, now = Date.now()): DetectedThoughtOpportunity | undefined {
+  const project = [...(ego.projectContexts ?? [])]
+    .filter((item) => item.modifiedFiles.length > 0 && item.verificationCommands.length > 0)
+    .filter((item) => now - Math.max(item.lastModifiedAt ?? 0, item.lastObservedAt) <= PROJECT_COCKPIT_EVIDENCE_WINDOW_MS)
+    .sort((left, right) => Math.max(right.lastModifiedAt ?? 0, right.lastObservedAt)
+      - Math.max(left.lastModifiedAt ?? 0, left.lastObservedAt))[0];
+  if (!project) return undefined;
+
+  const evidenceAt = Math.max(project.lastModifiedAt ?? 0, project.lastObservedAt);
+  const alreadyReported = (ego.memories ?? []).some((memory) =>
+    memory.type === "interaction"
+    && memory.tags.includes("outbound")
+    && memory.tags.includes("project-cockpit")
+    && memory.timestamp >= evidenceAt);
+  if (alreadyReported) return undefined;
+
+  const files = project.modifiedFiles.slice(-5).join(", ");
+  const verification = project.verificationCommands.slice(-2).join("; ");
+  return {
+    type: "help-offer",
+    trigger: "opportunity",
+    triggerDetail: `Verified project update: ${project.name}; changed files: ${files}; verification: ${verification}`,
+    priority: 99,
+    source: "system-monitor",
+    relatedNeeds: ["connection", "meaning"],
+    motivation: `Project cockpit: turn verified work in ${project.name} into a concise status, its user impact, and the next decision point.`,
+    suggestedAction: "proactive-check-in",
+    actionParams: {
+      projectCockpit: true,
+      projectName: project.name,
+      projectRoot: project.root,
+      projectFiles: files,
+      projectVerification: verification,
+      projectEvidenceAt: evidenceAt,
+      proactiveLane: "project",
+      proactiveTopicKey: proactiveTopicKey(`${project.name} ${project.root}`),
+      proactiveEvidenceAt: evidenceAt,
+    },
+  };
+}
+
+/**
+ * A bounded return to a concrete earlier problem or completed directive. This
+ * is deliberately not a generic "how is it going" prompt: an answer must
+ * already have been delivered, the original context must still be open, and
+ * the generated message is asked to name the decision or observable outcome
+ * that would determine the next useful action.
+ */
+function buildContinuityReviewOpportunity(ego: EgoState, now = Date.now()): DetectedThoughtOpportunity | undefined {
+  const inbound = (ego.memories ?? [])
+    .filter((memory) => memory.type === "interaction" && memory.tags.includes("inbound"))
+    .sort((left, right) => right.timestamp - left.timestamp);
+
+  for (const memory of inbound) {
+    const age = now - memory.timestamp;
+    if (age < CONTINUITY_REVIEW_MIN_AGE_MS || age > CONTINUITY_REVIEW_MAX_AGE_MS) continue;
+    const signals = memory.semanticSignals ?? [];
+    const eligible = signals.includes("problem")
+      || signals.includes("execution-directive")
+      || signals.includes("code-change")
+      || signals.includes("verification");
+    if (!eligible || signals.includes("closure")) continue;
+    if (!hasSubstantiveOutboundAnswerAfter(ego, memory)) continue;
+
+    const laterInbound = inbound.filter((item) => item.timestamp > memory.timestamp);
+    const closedOrAdopted = laterInbound.some((item) =>
+      item.semanticSignals?.includes("closure") || item.semanticSignals?.includes("adopted"));
+    if (closedOrAdopted) continue;
+
+    const reviewTag = `${CONTINUITY_REVIEW_TAG_PREFIX}${memory.id}`;
+    const alreadyReviewed = (ego.memories ?? []).some((item) =>
+      item.type === "interaction"
+      && item.tags.includes("outbound")
+      && item.tags.includes(reviewTag));
+    if (alreadyReviewed) continue;
+
+    const context = memory.content.replace(/\s+/g, " ").trim().slice(0, 500);
+    return {
+      type: "help-offer",
+      trigger: "opportunity",
+      triggerDetail: `Continuity review for completed context: ${context}`,
+      priority: 99,
+      source: "memory-recall",
+      relatedNeeds: ["connection", "meaning"],
+      motivation: "Return once to a previously supported concrete problem, identify the result that matters, and make the next action easier.",
+      suggestedAction: "proactive-check-in",
+      actionParams: {
+        continuityReview: true,
+        continuityReviewMemoryId: memory.id,
+        continuityReviewContext: context,
+        continuityReviewSourceTimestamp: memory.timestamp,
+        proactiveLane: "continuity",
+        proactiveTopicKey: proactiveTopicKey(context),
+        proactiveEvidenceAt: memory.timestamp,
+      },
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Review an explicit user-owned agenda item at a bounded checkpoint. Agenda
+ * data is intentionally separate from Soul's own goals: this lane must never
+ * invent a user objective from preference, personality, or casual chat.
+ */
+function buildAgendaReviewOpportunity(ego: EgoState, now = Date.now()): DetectedThoughtOpportunity | undefined {
+  const due = [...(ego.agendaItems ?? [])]
+    .filter((item) => item.status === "active" && item.confidence >= 0.8)
+    .filter((item) => (item.nextReviewAt ?? Infinity) <= now)
+    .sort((left, right) => (left.nextReviewAt ?? Infinity) - (right.nextReviewAt ?? Infinity));
+  for (const item of due) {
+    const revision = item.updatedAt;
+    const reviewTag = `${AGENDA_REVIEW_TAG_PREFIX}${item.id}:${revision}`;
+    const alreadyReviewed = (ego.memories ?? []).some((memory) =>
+      memory.type === "interaction"
+      && memory.tags.includes("outbound")
+      && memory.tags.includes(reviewTag));
+    if (alreadyReviewed) continue;
+    const checkpoint = item.successSignal || item.nextStep || item.objective || item.title;
+    const decisionHistory = (ego.decisionRecords ?? [])
+      .filter((record) => record.agendaItemId === item.id && Boolean(record.outcomeNote))
+      .slice(-3)
+      .map((record) => `${record.status}: ${record.outcomeNote}`);
+    return {
+      type: "help-offer",
+      trigger: "opportunity",
+      triggerDetail: `Explicit user agenda checkpoint: ${item.title}; review focus: ${checkpoint}`,
+      priority: 99,
+      source: "user-interaction",
+      relatedNeeds: ["connection", "meaning"],
+      motivation: "Help the user turn an explicit goal, commitment, or decision into an observable checkpoint and a smaller next action.",
+      suggestedAction: "proactive-check-in",
+      actionParams: {
+        agendaReview: true,
+        agendaItemId: item.id,
+        agendaRevision: revision,
+        agendaKind: item.kind,
+        agendaTitle: item.title,
+        agendaObjective: item.objective,
+        agendaNextStep: item.nextStep,
+        agendaSuccessSignal: item.successSignal,
+        agendaTimeHorizon: item.timeHorizon,
+        proactiveLane: "agenda",
+        proactiveTopicKey: proactiveTopicKey(`${item.title} ${checkpoint}`),
+        proactiveEvidenceAt: item.updatedAt,
+        ...(decisionHistory.length > 0 ? { agendaDecisionHistory: decisionHistory } : {}),
+      },
+    };
+  }
+  return undefined;
+}
+
+function buildDecisionOutcomeReviewOpportunity(ego: EgoState, now = Date.now()): DetectedThoughtOpportunity | undefined {
+  const due = [...(ego.decisionRecords ?? [])]
+    .filter((record) => record.status === "adopted")
+    .filter((record) => !record.outcomeReviewedAt && now - record.outboundAt >= DECISION_OUTCOME_REVIEW_DELAY_MS)
+    .sort((left, right) => left.outboundAt - right.outboundAt);
+  for (const record of due) {
+    const tag = `${DECISION_OUTCOME_TAG_PREFIX}${record.id}`;
+    const alreadyAsked = (ego.memories ?? []).some((memory) =>
+      memory.type === "interaction" && memory.tags.includes("outbound") && memory.tags.includes(tag));
+    if (alreadyAsked) continue;
+    const item = (ego.agendaItems ?? []).find((agenda) => agenda.id === record.agendaItemId);
+    if (!item || item.status !== "active") continue;
+    return {
+      type: "help-offer",
+      trigger: "opportunity",
+      triggerDetail: `Decision outcome review: ${record.title}; expected signal: ${record.expectedSignal ?? "not specified"}`,
+      priority: 100,
+      source: "memory-recall",
+      relatedNeeds: ["connection", "meaning"],
+      motivation: "Close the loop on an explicitly adopted decision by comparing the expected signal with the user's observed result.",
+      suggestedAction: "proactive-check-in",
+      actionParams: {
+        decisionOutcomeReview: true,
+        decisionRecordId: record.id,
+        decisionTitle: record.title,
+        decisionRecommendation: record.recommendation,
+        decisionExpectedSignal: record.expectedSignal,
+        proactiveLane: "agenda",
+        proactiveTopicKey: proactiveTopicKey(`${record.title} ${record.expectedSignal ?? ""}`),
+        proactiveEvidenceAt: record.feedbackAt ?? record.outboundAt,
+      },
+    };
+  }
+  return undefined;
 }
 
 function analyzeMemories(memories: SoulMemory[]): DetectedThoughtOpportunity[] {
@@ -993,7 +1323,10 @@ function buildUserProfile(ego: EgoState): {
     "error", "bug", "issue", "problem", "stuck", "can't", "doesn't work", "failed",
     "错误", "问题", "不行", "不行了", "解决不了", "卡在", "报错", "失败",
   ];
-  for (const mem of ego.memories.filter((m) => m.type === "interaction" && m.tags.includes("inbound")).slice(-20)) {
+  for (const mem of ego.memories
+    .filter((m) => m.type === "interaction" && m.tags.includes("inbound"))
+    .slice(-20)
+    .reverse()) {
     const lower = mem.content.toLowerCase();
     if (problemPatterns.some((p) => lower.includes(p)) && challenges.length < 5) {
       challenges.push(mem.content.slice(0, 80));
@@ -1391,7 +1724,9 @@ function isForwardedTaskReport(text: string): boolean {
 function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoughtOpportunity[] {
   const opportunities: DetectedThoughtOpportunity[] = [];
   const { ego } = ctx;
-  const now = Date.now();
+  const now = ego.lastInteractionTime && Number.isFinite(ctx.timeSinceLastInteraction)
+    ? ego.lastInteractionTime + ctx.timeSinceLastInteraction
+    : Date.now();
 
   // Look back up to 7 days for conversation context (not just 24h)
   const oneWeekAgo = now - 7 * 24 * 60 * 60 * 1000;
@@ -1581,10 +1916,13 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
   // =====================================================
   if (recentInteractions.length > 0 && opportunities.length === 0) {
     const lastInteraction = recentInteractions[0];
+    // Never follow up on Soul's own output. A delivered proactive message is
+    // already an answer, not a new user turn that needs another response.
+    const lastInteractionWasInbound = lastInteraction.tags.includes("inbound");
     const minutesSinceInteraction = (now - lastInteraction.timestamp) / (1000 * 60);
 
     // After 3-60 minutes: simple follow-up with send-message
-    if (minutesSinceInteraction >= 3 && minutesSinceInteraction <= 60) {
+    if (lastInteractionWasInbound && minutesSinceInteraction >= 3 && minutesSinceInteraction <= 60) {
       const content = lastInteraction.content.slice(0, 80);
       opportunities.push({
         type: "conversation-replay",
@@ -1666,7 +2004,10 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
     ...userProfile.projects.map((p) => ({ topic: p, source: "project" as const })),
     ...userProfile.interests.slice(0, 3).map((i) => ({ topic: i, source: "interest" as const })),
     ...userProfile.skills.slice(0, 2).map((s) => ({ topic: s, source: "skill" as const })),
-  ].filter(({ topic }) => !matchesAnyTopic(topic, topicFocus.deprioritized));
+  ].map(({ topic, source }) => ({
+    topic: learnableUserTopic(source === "project" ? "project" : "interest", topic),
+    source,
+  })).filter(({ topic }) => topic.length > 0 && !matchesAnyTopic(topic, topicFocus.deprioritized));
 
   for (const { topic, source } of userTopics.slice(0, 3)) {
     // Check if Soul has recent (< 24h) knowledge about this topic
@@ -1720,7 +2061,8 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
       now - 24 * 60 * 60 * 1000,
     ) || (challengeState?.researchAttempts ?? 0) > 0;
 
-    if (!hasRecentSearch && isSearchableContent(latestChallenge) && !matchesAnyTopic(latestChallenge, topicFocus.deprioritized)) {
+    if (challengeMemory && !hasRecentSearch && isSearchableContent(latestChallenge)
+      && !matchesAnyTopic(latestChallenge, topicFocus.deprioritized)) {
       const searchQuery = latestChallenge.slice(0, 50);
       opportunities.push({
         type: "conversation-replay",
@@ -1733,10 +2075,8 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
         suggestedAction: "search-web",
         actionParams: {
           query: searchQuery,
-          ...(challengeMemory ? {
-            conversationReplayMemoryId: challengeMemory.id,
-            conversationReplaySourceTimestamp: challengeMemory.timestamp,
-          } : {}),
+          conversationReplayMemoryId: challengeMemory.id,
+          conversationReplaySourceTimestamp: challengeMemory.timestamp,
         },
       });
     }
@@ -1845,31 +2185,37 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
   // 7. Proactive content push — based on user profile interests
   //    Push relevant articles/news based on what the user likes.
   //    Infers country from language to pick appropriate sources.
-  //    Max once per 12 hours.
+  //    A configured radar receives one turn per six-hour window. Its executor
+  //    still requires fresh external evidence before anything can be sent.
   // =====================================================
-  const userInterests = activeUserFacts(ego)
+  const discoveryTopics = uniqueTopics(activeUserFacts(ego)
     .filter((f) => ["interest", "tech_stack", "project"].includes(f.category) && f.confidence >= 0.4)
     .filter((f) => !matchesAnyTopic(f.content, topicFocus.deprioritized))
+    .flatMap((fact) => {
+      const topic = externalDiscoveryTopic(fact.category, fact.content);
+      return topic ? [topic, ...adjacentDiscoveryTopics(topic)] : [];
+    }))
     .slice(0, 5);
-  const topicPrefs = (ego.userPreferences ?? [])
-    .filter((p) => p.validity !== "superseded" && p.aspect === "topic_preference" && p.confidence >= 0.4)
-    .slice(0, 3);
 
-  if ((userInterests.length > 0 || topicFocus.active.length > 0)
+  if (discoveryTopics.length > 0
       && !hasUnresolvedLocalEvidenceMissingResult(ego)) {
+    const radarEnabled = ctx.proactivePortfolio?.interestRadar === true;
+    const contentPushInterval = proactiveObservationIntervalMs(
+      ctx,
+      radarEnabled ? INTEREST_RADAR_INTERVAL_MS : 2 * 60 * 60 * 1000,
+    );
     const hasRecentPush = ego.memories.some(
       (m) =>
         m.type === "learning" &&
         m.tags.includes("proactive-content-push") &&
-        m.timestamp > now - 2 * 60 * 60 * 1000,  // 2 hours
+        m.timestamp > now - contentPushInterval,
     );
 
     if (!hasRecentPush) {
-      const interestsSummary = [
-        ...topicFocus.active.map((topic) => `[focus] ${topic}`),
-        ...userInterests.map((f) => `[${f.category}] ${f.content}`),
-      ].join("; ");
-      const prefsSummary = topicPrefs.map((p) => p.preference).join("; ") || "";
+      const explorationLens = EXPLORATION_LENSES[
+        Math.floor(now / contentPushInterval) % EXPLORATION_LENSES.length
+      ];
+      const interestsSummary = discoveryTopics.join("; ");
 
       const lang = ego.userLanguage;
       const userSamples = ego.recentUserMessages ?? [];
@@ -1882,16 +2228,29 @@ function analyzeConversationReplay(ctx: ThoughtGenerationContext): DetectedThoug
       opportunities.push({
         type: "opportunity-detected",
         trigger: "curiosity",
-        triggerDetail: `Content push based on user interests: ${interestsSummary.slice(0, 100)}`,
-        priority: 73,
+        triggerDetail: `${radarEnabled ? "Interest radar" : "Content push"} based on user interests: ${interestsSummary.slice(0, 100)}`,
+        priority: radarEnabled ? 99 : 73,
         source: "user-interaction",
         relatedNeeds: ["connection", "growth"],
         motivation: `User is interested in: ${interestsSummary} — finding relevant content to share`,
         suggestedAction: "proactive-content-push",
         actionParams: {
           interests: interestsSummary,
-          preferences: [prefsSummary, topicFocus.summary].filter(Boolean).join("; "),
+          preferences: "Prefer concrete, decision-relevant findings supported by primary sources.",
           regionHint: contentRegionHint,
+          interestRadar: radarEnabled,
+          explorationLens,
+          proactiveLane: "interest",
+          proactiveTopicKey: proactiveTopicKey(`${interestsSummary} ${explorationLens}`),
+          proactiveEvidenceAt: Math.max(
+            ...activeUserFacts(ego)
+              .filter((fact) => {
+                const topic = externalDiscoveryTopic(fact.category, fact.content);
+                return topic && discoveryTopics.some((item) => item === topic || adjacentDiscoveryTopics(topic).includes(item));
+              })
+              .map((fact) => fact.updatedAt),
+            0,
+          ),
         },
       });
     }
@@ -1965,8 +2324,28 @@ function analyzeContextualTriggers(
     const contextualNow = ego.lastInteractionTime && Number.isFinite(ctx.timeSinceLastInteraction)
       ? ego.lastInteractionTime + ctx.timeSinceLastInteraction
       : Date.now();
+    if (ctx.proactivePortfolio?.projectCockpit === true) {
+      const cockpit = buildProjectCockpitOpportunity(ego, contextualNow);
+      if (cockpit) opportunities.push(cockpit);
+    }
+    if (ctx.proactivePortfolio?.continuityCompanion === true) {
+      const continuity = buildContinuityReviewOpportunity(ego, contextualNow);
+      if (continuity) opportunities.push(continuity);
+    }
+    if (ctx.proactivePortfolio?.agendaCompanion === true) {
+      const decisionOutcome = buildDecisionOutcomeReviewOpportunity(ego, contextualNow);
+      if (decisionOutcome) opportunities.push(decisionOutcome);
+      const agenda = buildAgendaReviewOpportunity(ego, contextualNow);
+      if (agenda) opportunities.push(agenda);
+    }
     const guidance = buildMentorGuidanceCandidate(ego, contextualNow);
-    const dailyHelp = buildDailyHelpOpportunity(ego, contextualNow);
+    const dailyHelp = buildDailyHelpOpportunity(
+      ego,
+      contextualNow,
+      ctx.proactivePortfolio?.curiosityCompanion === true,
+      proactiveObservationIntervalMs(ctx, DAILY_HELP_BASELINE_INTERVAL_MS),
+      (ctx.thoughtFrequency ?? 1) < 0.5 ? 15 * 60 * 1000 : CURIOSITY_INTERVAL_MS,
+    );
     if (dailyHelp && (!guidance || dailyHelp.actionParams?.newImmediateEvidence === true)) opportunities.push(dailyHelp);
     if (guidance) {
       opportunities.push({
@@ -1991,6 +2370,9 @@ function analyzeContextualTriggers(
           dailyHelpContext: guidance.goal,
           dailyHelpAngle: "connect confirmed long-term patterns to one reversible next action",
           newImmediateEvidence: false,
+          proactiveLane: "user-goal",
+          proactiveTopicKey: proactiveTopicKey(`${guidance.goal} ${guidance.evidence.join(" ")}`),
+          proactiveEvidenceAt: ego.userModel.lastUpdatedAt,
         },
       });
     }
@@ -2704,7 +3086,9 @@ async function expandThoughtActionWithAdjacentIdea(
     .slice(0, 6)
     .map((m) => m.content);
   const topicFocus = buildTopicFocusProfile(ctx.ego);
-  const personalityPrefs = `${topicFocus.summary || ""}\n${describePersonalityProfile(ctx.ego)}`.trim();
+  const personalityPrefs = actionType === "proactive-content-push"
+    ? describePersonalityProfile(ctx.ego)
+    : `${topicFocus.summary || ""}\n${describePersonalityProfile(ctx.ego)}`.trim();
 
   const isSearchAction = actionType === "search-web";
   const sourceText = isSearchAction
@@ -2931,6 +3315,39 @@ async function generateLLMThoughtPrompt(
   recentCognitiveMoves: string[] = [],
 ): Promise<string> {
   const { ego } = ctx;
+
+  if (opportunity.suggestedAction === "proactive-content-push") {
+    const interests = typeof opportunity.actionParams?.interests === "string"
+      ? opportunity.actionParams.interests : opportunity.motivation;
+    const lens = typeof opportunity.actionParams?.explorationLens === "string"
+      ? opportunity.actionParams.explorationLens : "adjacent practical value";
+    const recentPushes = ego.memories
+      .filter((memory) => memory.tags.includes("proactive-content-push"))
+      .sort((left, right) => right.timestamp - left.timestamp)
+      .slice(0, 5)
+      .map((memory) => `- ${memory.content.replace(/\s+/g, " ").slice(0, 180)}`)
+      .join("\n") || "- none";
+    return `Form one outward-looking discovery thought for a proactive interest radar.
+
+Exact discovery subjects:
+${interests}
+
+Exploration lens:
+${lens}
+
+Recent pushes to avoid repeating:
+${recentPushes}
+
+Identify a fresh external development, adjacent field, concrete tool, research
+result, or decision-relevant question worth investigating. Stay anchored to the
+exact discovery subjects. Do not switch to internal runtime state, restart
+procedures, logs, testing workflow, prompt design, messaging policy, or the
+assistant's own implementation. Those are operating context, not interests.
+Return a specific research intent with a clear reason it may matter to the user.
+If the supplied subjects do not support an outward-looking discovery, return
+exactly NO_THOUGHT. Write in the language of the most recent conversation and
+return only the thought.`;
+  }
 
   const needsList = opportunity.relatedNeeds
     .map((key) => {

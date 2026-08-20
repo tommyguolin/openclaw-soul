@@ -33,14 +33,16 @@ Multiplier for how often Soul generates thoughts and attempts actions. By
 default it also controls proactive message pacing for backward compatibility.
 Set `expressionFrequency` separately when you want accelerated cognition without
 accelerated user-visible messages. Values below `0.5` enter observation-test
-mode: thought budgets are higher and action cooldowns are shorter. Gateway
+mode: every service poll may form a candidate, empty cycles never slow later
+polling, and time-based waits for proactive actions are bypassed. Novelty,
+evidence, safety, and exact-duplicate checks still apply. Gateway
 startup remains silent until Soul has grounded user value. Optional content
 discovery retains topic-family rest; proactive-help eligibility is separately
 driven by delivered messages and fresh evidence, and never creates a speaking quota.
 
 | Value | Behavior |
 |-------|----------|
-| `0.2` | Testing — thoughts every ~1 min, proactive messages can recur after short cooldowns |
+| `0.2` | Testing — every service poll may think; message cadence depends on `expressionFrequency` |
 | `0.5` | Chatty — 2x more active than default |
 | `1.0` | Default — balanced (8-12 min active, 20-45 min away) |
 | `2.0` | Quiet — 2x less frequent |
@@ -55,16 +57,19 @@ driven by delivered messages and fresh evidence, and never creates a speaking qu
 
 Controls the minimum interval between ordinary user-visible proactive messages.
 Task-result delivery follows its own rules. Gateway startup does not emit an
-availability greeting.
-This is the recommended testing configuration:
+availability greeting. Values below `0.5` use a five-minute observation cadence;
+this is output pacing, not a pause in thought generation.
+This is the recommended high-activity testing configuration:
 
 ```bash
-openclaw config set plugins.entries.soul.config.thoughtFrequency 0.3
-openclaw config set plugins.entries.soul.config.expressionFrequency 1.0
+openclaw config set plugins.entries.soul.config.checkIntervalMs 60000
+openclaw config set plugins.entries.soul.config.thoughtFrequency 0.35
+openclaw config set plugins.entries.soul.config.expressionFrequency 0.1
 ```
 
-Soul then thinks and tests actions quickly while preserving normal production
-message pacing.
+Soul then evaluates thought candidates every minute and may deliver a distinct,
+grounded proactive message after five minutes. Use `expressionFrequency=1.0`
+only when rapid cognition with normal production message pacing is intentional.
 
 ### `enabled`
 
@@ -202,8 +207,51 @@ to speak: no information gain means silence. New task results and grounded
 findings may trigger contact immediately. Every outbound message must still be non-duplicative, useful, factually
 supported, safe, and outside the active-conversation quiet period.
 When multiple grounded topics are available, a topic delivered in the previous
-six hours rests so another project or need can receive attention. This is topic
+24 hours rests so another project or need can receive attention. This is topic
 rotation, not a message quota: new evidence can bypass the rest immediately.
+
+### `proactivePortfolio`
+
+An opt-in set of bounded proactive lanes. Each lane remains subject to the
+ordinary factuality, repetition, timing, and channel gates.
+
+```json
+{
+  "proactivePortfolio": {
+    "projectCockpit": true,
+    "interestRadar": true,
+    "curiosityCompanion": true,
+    "continuityCompanion": true,
+    "agendaCompanion": true
+  }
+}
+```
+
+- `projectCockpit` sends one concise status only after the host-agent context
+  records both changed project files and a verification command. It does not
+  send generic project check-ins, and it will not repeat the same evidence.
+- `interestRadar` explores at most once every six hours. Each window rotates
+  through a different lens, such as technical capability, workflow leverage,
+  human factors, ecosystem change, or long-horizon consequence. A result must
+  establish a fresh, grounded finding; otherwise the lane stays silent. It is
+  not a news quota.
+- `curiosityCompanion` asks at most one focused question per day when Soul lacks
+  enough breadth about what matters to the user. A question rests for two weeks,
+  and the lane never emits a questionnaire, invented observation, or request for
+  permission. Answers become evidence for later, more relevant help.
+- `continuityCompanion` makes one evidence-backed return to a problem or
+  directive after Soul has already delivered a substantive response. It waits
+  at least 18 hours, stops if the user closes or adopts the thread, and records
+  the specific source interaction so it cannot repeat the same follow-up.
+- `agendaCompanion` keeps a separate account of user-explicit goals,
+  commitments, and pending decisions. It never turns a request to Soul,
+  casual conversation, or inferred personality into an agenda item. A due
+  item receives one checkpoint review based on its stated next step or success
+  signal; a new explicit user update creates the next eligible revision.
+  For a decision, Soul also records the delivered recommendation, its stated
+  evidence, and the expected signal. Only an explicit adoption triggers one
+  later outcome check; an explicit outcome report, correction, or rejection
+  updates that record for use in later recommendations.
 
 ### Codex conversation and project-continuity permission
 

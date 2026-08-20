@@ -157,6 +157,68 @@ export interface UserPreference {
   supersededById?: string;
 }
 
+/** A user-explicit outcome, commitment, or pending decision. Never inferred from casual conversation. */
+export interface UserAgendaItem {
+  id: string;
+  kind: "goal" | "commitment" | "decision";
+  title: string;
+  objective?: string;
+  nextStep?: string;
+  successSignal?: string;
+  timeHorizon?: string;
+  confidence: number;
+  sourceMessageId?: string;
+  status: "active" | "paused" | "completed" | "abandoned";
+  createdAt: number;
+  updatedAt: number;
+  nextReviewAt?: number;
+  lastReviewedAt?: number;
+}
+
+/** A bounded record of a Soul recommendation for an explicit user decision. */
+export interface UserDecisionRecord {
+  id: string;
+  agendaItemId: string;
+  agendaRevision: number;
+  title: string;
+  recommendation: string;
+  evidenceSummary: string[];
+  expectedSignal?: string;
+  status: "proposed" | "adopted" | "reviewed" | "completed" | "rejected";
+  createdAt: number;
+  outboundAt: number;
+  feedbackAt?: number;
+  outcomeNote?: string;
+  outcomeReviewedAt?: number;
+}
+
+export type ProactiveThoughtLane =
+  | "project"
+  | "agenda"
+  | "continuity"
+  | "interest"
+  | "recent-topic"
+  | "grounded-finding"
+  | "curiosity"
+  | "user-goal"
+  | "user-preference"
+  | "internal";
+
+export interface ProactiveTopicAttempt {
+  topicKey: string;
+  lane: ProactiveThoughtLane;
+  subject?: string;
+  attemptedAt: number;
+  evidenceAt: number;
+  outcome: "delivered" | "quality-rejected" | "failed";
+  detail?: string;
+}
+
+/** Durable topic fatigue and lane history for user-visible proactive thought. */
+export interface ProactiveThoughtState {
+  topicAttempts: ProactiveTopicAttempt[];
+}
+
 export interface EgoNeed {
   name: string;
   current: number;
@@ -375,7 +437,8 @@ export type InteractionSemanticSignal =
   | "code-change"
   | "verification"
   | "local-evidence"
-  | "self-improvement";
+  | "self-improvement"
+  | "outcome-report";
 
 export interface Thought {
   id: string;
@@ -494,6 +557,12 @@ export interface EgoState {
   memories: SoulMemory[];
   userFacts: UserFact[];
   userPreferences: UserPreference[];
+  /** Explicit user agenda, kept separate from Soul's own goals and tasks. */
+  agendaItems: UserAgendaItem[];
+  /** Outcome history for Soul recommendations attached to explicit user decisions. */
+  decisionRecords: UserDecisionRecord[];
+  /** Prevents restarts from reviving the same rejected proactive subject. */
+  proactiveThoughtState?: ProactiveThoughtState;
   /** Evidence-based longitudinal understanding used for calibrated guidance. */
   userModel: UserLongTermModel;
   personality: PersonalityTraits;
@@ -547,6 +616,14 @@ export interface ThoughtGenerationContext {
   contextHints: string[];
   /** Frequency multiplier for all thought intervals. Default: 1.0 */
   thoughtFrequency?: number;
+  /** Explicit opt-in lanes for bounded, user-visible proactive work. */
+  proactivePortfolio?: {
+    projectCockpit?: boolean;
+    interestRadar?: boolean;
+    curiosityCompanion?: boolean;
+    continuityCompanion?: boolean;
+    agendaCompanion?: boolean;
+  };
 }
 
 export interface SoulActionResult {

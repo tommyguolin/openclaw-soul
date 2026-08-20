@@ -265,7 +265,7 @@ All options have sensible defaults. Only configure what you need.
 
 - **`autonomousActions`** — Allow Soul to edit files and run commands. When `false`, Soul can still read files and run diagnostics, but cannot modify anything. When `true`, Soul can fix bugs, edit its own code, and run any command.
 - **`thoughtFrequency`** — How often Soul thinks and attempts actions. `0.2`-`0.4` is useful for accelerated testing, `1.0` for default, `2.0` for quiet.
-- **`expressionFrequency`** — Ordinary user-visible proactive pacing. Set `thoughtFrequency=0.3` and `expressionFrequency=1.0` to observe cognition quickly without making the assistant three times chattier. Task-result delivery follows its own rules; gateway startup is silent until Soul has grounded user value to share.
+- **`expressionFrequency`** — Ordinary user-visible proactive pacing. For high-activity testing, use `checkIntervalMs=60000`, `thoughtFrequency=0.35`, and `expressionFrequency=0.1`: every poll may form a thought and distinct grounded messages use a five-minute observation cadence. Set `expressionFrequency=1.0` only when normal production output pacing is intentional. Task-result delivery follows its own rules; gateway startup is silent until Soul has grounded user value to share.
 - **`cognitionMode`** — `legacy` keeps current behavior. `observe` records activation without an LLM. `shadow` generates private thoughts into an isolated experiment pool. `primary` makes Activation/Workspace the ordinary private-thought source while keeping operational detectors and every existing expression/action safety gate.
 - **`cognitiveTemperament`** — Controls associative breadth inside private cognition: `focused` favors near continuity, `balanced` is the default, and `expansive` permits more structurally bridged material. Active troubleshooting automatically narrows regardless of this setting.
 - **`expressionPolicy`** — `legacy` disables the feedback layer. With `cognitionMode=primary`, `observe` records objective reply/no-reply observations without changing behavior, while `adaptive` lets high-confidence explicit feedback adjust expression waiting time and value threshold only. No reply is recorded as uncertain, never as automatic rejection or annoyance.
@@ -337,6 +337,7 @@ npm run thought-lab -- \
   --simulated-hours 168 \
   --step-minutes 30 \
   --thought-frequency 1.0 \
+  --proactive-portfolio all \
   --seed 20260724 \
   --mode baseline
 ```
@@ -348,11 +349,12 @@ without conflating them with production timing.
 Optional private thoughts are accepted only when they add information. Reworded
 conclusions, repeated cognitive moves for the same opportunity family, and
 empty intentions to help or share become natural silence. User-visible proactive
-help follows a separate delivery contract: roughly every two hours Soul may
-review grounded context for a distinct, decision-changing angle, but the timer
-is an opportunity rather than a quota. No information gain means silence, while
-newly completed tasks and grounded findings can trigger outreach immediately.
-There is no daily minimum or count ceiling.
+help follows separate lane pacing. Grounded project and agenda help is eligible
+roughly every six hours, a configured interest radar can explore a fresh sourced
+angle every six hours, and focused curiosity is eligible once per day. These are
+opportunities rather than quotas. No information gain means silence, while newly
+completed tasks and grounded findings can trigger outreach immediately. Use
+`--proactive-portfolio all` to include every configured lane in a fast simulation.
 Every generated message still passes factuality, usefulness, semantic-quality,
 similarity, active-conversation, and channel-delivery gates.
 

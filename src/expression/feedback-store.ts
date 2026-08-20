@@ -98,9 +98,14 @@ export class ExpressionFeedbackStore {
     for (const event of events) {
       const current = latestByProposal.get(event.proposalId);
       if (!current || event.observedAt >= current.observedAt) latestByProposal.set(event.proposalId, event);
-      if (event.inference.confidence >= 0.7) this.adapt(policy, event.inference.label);
     }
     const latest = [...latestByProposal.values()].sort((a, b) => a.observedAt - b.observedAt);
+    // A later user response supersedes an earlier interpretation of the same
+    // outreach. Applying both would make stale corrections accumulate forever
+    // even after the user gives newer, positive feedback.
+    for (const event of latest) {
+      if (event.inference.confidence >= 0.7) this.adapt(policy, event.inference.label);
+    }
     let unansweredStreak = 0;
     for (const event of latest.reverse()) {
       if (!event.observations.includes("no-reply-window")) break;
