@@ -53,6 +53,7 @@ const ACTIVATION_RETRY_INTERVAL_MS = 5 * 60 * 1000;
 const ACTIVATION_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_ACTIVATION_ATTEMPTS = 3;
 const READABLE_EVIDENCE_EXTENSIONS = [".log", ".txt", ".json", ".csv", ".md", ".yaml", ".yml", ".conf"];
+const AUTONOMOUS_REPORT_SNIPPET_LIMIT = 8000;
 
 /** Track recently sent report messages to prevent duplicates. */
 const recentReportedMessages: Map<string, number> = new Map();
@@ -532,7 +533,7 @@ async function resolveSubagentFinalReport(
     subResult.success
       ? (settleOptions?.successPollMs ?? SUBAGENT_SUCCESS_POLL_MS)
       : (settleOptions?.failurePollMs ?? 5_000),
-    !subResult.success,
+    false,
   );
   if (delayedReport) return delayedReport;
 
@@ -587,19 +588,23 @@ async function resolveSubagentFinalReport(
   try {
     const output = subResult.output.trim();
     if (subResult.success && output) {
-      return `Status: partial\n\n## Outcome\nSubagent finished but did not produce a complete final report before settle.\n\n### Captured output\n${output.slice(0, 800)}\n\n## Changes\nNo files were confirmed changed.\n\n## Verification\nNo verification was run.\n\n## Metrics\nSubagent output: ${output.length} chars.\n\n## Next\nReduce iteration scope so subagent can finish within budget.`;
+      const capturedOutput = normalizeTaskResultForReport(output).slice(0, AUTONOMOUS_REPORT_SNIPPET_LIMIT);
+      return `Status: partial\n\n## Outcome\nSubagent finished but did not produce a complete final report before settle.\n\n### Captured output\n${capturedOutput}\n\n## Changes\nNo files were confirmed changed.\n\n## Verification\nNo verification was run.\n\n## Metrics\nSubagent output: ${output.length} chars.\n\n## Next\nReduce iteration scope so subagent can finish within budget.`;
     }
 
-    return `Status: failed\n\n## Outcome\nSubagent failed with no recoverable output.\n\n### Details\n${(subResult.error || subResult.output || "Subagent failed with no output").slice(0, 800)}\n\n## Changes\nNo files were changed.\n\n## Verification\nNo verification was run.\n\n## Metrics\nNone.\n\n## Next\nCheck subagent runtime availability and gateway connectivity before retrying.`;
+    const details = normalizeTaskResultForReport(subResult.error || subResult.output || "Subagent failed with no output")
+      .slice(0, AUTONOMOUS_REPORT_SNIPPET_LIMIT);
+    return `Status: failed\n\n## Outcome\nSubagent failed with no recoverable output.\n\n### Details\n${details}\n\n## Changes\nNo files were changed.\n\n## Verification\nNo verification was run.\n\n## Metrics\nNone.\n\n## Next\nCheck subagent runtime availability and gateway connectivity before retrying.`;
   } catch {
     if (subResult.success) {
       const output = subResult.output.trim();
       if (output) {
-        return `Status: partial\n\n## Outcome\nSubagent finished but did not produce a complete final report.\n\n### Captured output\n${output.slice(0, 800)}\n\n## Changes\nNo files were confirmed changed.\n\n## Verification\nNo verification was run.\n\n## Metrics\nSubagent output: ${output.length} chars.\n\n## Next\nReduce iteration scope so subagent can finish within budget.`;
+        const capturedOutput = normalizeTaskResultForReport(output).slice(0, AUTONOMOUS_REPORT_SNIPPET_LIMIT);
+        return `Status: partial\n\n## Outcome\nSubagent finished but did not produce a complete final report.\n\n### Captured output\n${capturedOutput}\n\n## Changes\nNo files were confirmed changed.\n\n## Verification\nNo verification was run.\n\n## Metrics\nSubagent output: ${output.length} chars.\n\n## Next\nReduce iteration scope so subagent can finish within budget.`;
       }
     }
 
-    return `Status: failed\n\n## Outcome\n${subResult.error || subResult.output || "Subagent failed with no output"}`;
+    return `Status: failed\n\n## Outcome\n${normalizeTaskResultForReport(subResult.error || subResult.output || "Subagent failed with no output").slice(0, AUTONOMOUS_REPORT_SNIPPET_LIMIT)}`;
   }
 }
 
@@ -3087,9 +3092,9 @@ Remaining risk or a sensible next improvement.`;
   if (requiresActivation) report = markReportAwaitingRestart(report);
   writeTaskReportFile(resultFilePath, report);
 
-  // Determine task status from the report's Status: line.
-  // "completed" → completed; "partial"/"blocked" → also completed (did useful work,
-  //   should NOT trigger failure backoff); everything else → failed.
+  // Preserve partial/blocked evidence in the report, but keep the task state
+  // aligned with every other completion and polling path: only an explicit
+  // completed/awaiting-restart report is a successful autonomous run.
   const taskStatus: TaskStatus = reportStatusToTaskStatus(report);
 
   await updateEgoStore(resolveEgoStorePath(), (e) => {
@@ -3105,9 +3110,8 @@ Remaining risk or a sensible next improvement.`;
     return e;
   });
 
-  // Success if the report indicates a terminal state (completed/partial/blocked),
-  // regardless of whether subResult.success was false (e.g. timeout — the subagent
-  // may have finished writing during the grace period).
+  // A normally exiting runner is not itself evidence of task completion. The
+  // report must explicitly record a completed or activation-pending outcome.
   const success = reportRepresentsSuccessfulCompletion(report);
   log.info(`Subagent-improve ${taskId}: status=${taskStatus}, success=${success}`);
 
@@ -3332,19 +3336,26 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
         // generic failure summary.
         /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(source)
         || /(修复|修复了|已修复|修改|改动|完成|完成度|验证|通过|失败|错误|问题|原因|根因|分析|发现|改进|优化|新增|删除|正常|成功|结果|指标|编译|构建|测试|运行)/.test(source);
+      const bestAssistantText = allAssistantTexts.length > 0
+        ? allAssistantTexts.sort((a, b) => b.length - a.length)[0]
+        : lastAssistantText;
+      const bestToolText = reportCandidates.length > 0
+        ? reportCandidates.sort((a, b) => b.length - a.length)[0]
+        : "";
+      const bestEvidenceText = [bestAssistantText, bestToolText].filter((item): item is string => Boolean(item)).sort((a, b) => b.length - a.length)[0] ?? "";
 
       // A prompt/tool error can occur before a later recovery write. Only turn
       // it into a failure after scanning the whole session for a final report.
       if (promptError) {
-        const recoveredBest = allAssistantTexts.length > 0
-          ? allAssistantTexts.sort((a, b) => b.length - a.length)[0]
-          : lastAssistantText;
-        const sourceForGate = recoveredBest || toolFailure;
+        const sourceForGate = bestEvidenceText || toolFailure;
         const detail = [
           `Agent session ${name.name} failed before writing the required result file.`,
           `Error: ${promptError}`,
           toolFailure ? `Last tool failure: ${toolFailure}` : "",
           lastAssistantText ? `Last assistant text: ${lastAssistantText.slice(0, 600)}` : "",
+          bestEvidenceText && bestEvidenceText !== lastAssistantText
+            ? `Best evidence excerpt (${bestEvidenceText.length} chars): ${bestEvidenceText.slice(0, 1600)}`
+            : "",
         ].filter(Boolean).join("\n");
         // Even with a prompt error, substantive partial work that survives in
         // the session must be preserved as partial rather than collapsed into a
@@ -3362,29 +3373,24 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
       // (e.g. a write whose output echoes the report, or a command echoing the
       // result) can leave no meaningful assistant narration, so the real work
       // would otherwise be silently collapsed into a generic failure summary.
-      const bestText = allAssistantTexts.length > 0
-        ? allAssistantTexts.sort((a, b) => b.length - a.length)[0]
-        : lastAssistantText;
+      const bestText = bestEvidenceText;
       // Fall back to the best non-assistant candidate (tool-result blocks that
       // carried the task marker) when no substantive assistant text exists at
       // all. This keeps genuine partial work visible instead of dropping it.
-      const bestSourceText = (bestText || reportCandidates.length > 0)
-        ? (bestText || reportCandidates.sort((a, b) => b.length - a.length)[0])
-        : "";
-      if (bestSourceText) {
+      if (bestText) {
         // Try to find the most informative assistant text by scanning all
         // assistant messages. The last message is often a brief transition
         // ("Let me look at where X occurs") while earlier messages contain
         // the actual analysis. Use the longest substantive message for
         // both the hasUsefulPartial check and the detail output.
         const detail = `Agent session ${name.name} stopped before producing a final result file${task.resultFilePath ? ` (${task.resultFilePath})` : ""}.${
-          bestSourceText !== lastAssistantText
-            ? ` Best analysis excerpt (${bestSourceText.length} chars): ${bestSourceText.slice(0, 1600)}`
+          bestText !== lastAssistantText
+            ? ` Best analysis excerpt (${bestText.length} chars): ${bestText.slice(0, 1600)}`
             : ` Last partial output: ${lastAssistantText.slice(0, 1200)}`
         }`;
         return {
           status: "failed",
-          result: hasUsefulPartial(bestSourceText) ? buildPartialTaskReport(task, detail) : buildFailureTaskReport(task, detail),
+          result: hasUsefulPartial(bestText) ? buildPartialTaskReport(task, detail) : buildFailureTaskReport(task, detail),
         };
       }
     }

@@ -872,6 +872,53 @@ Tighten the hasUsefulPartial threshold to avoid generic summaries.`;
   }
 });
 
+test("success fallback keeps late-report details beyond the old 800-char excerpt", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-long-output-fallback-"));
+  try {
+    const { __testOnlyResolveSubagentFinalReport } = await import(`../src/autonomous-actions.js?long-output-fallback=${Date.now()}`);
+    const resultFilePath = path.join(directory, "missing-result.md");
+    const filler = "padding ".repeat(160);
+    const longOutput = [
+      "Status: completed",
+      "",
+      "## Outcome",
+      "Subagent returned before writing the final report file.",
+      "",
+      "## Changes",
+      "Adjusted the report recovery path to preserve longer evidence excerpts.",
+      filler,
+      "Late evidence marker: the real verification details live after the old 800-character cutoff.",
+      "Follow-up detail: the fallback should keep this sentence too.",
+    ].join("\n");
+
+    const task = {
+      id: "long-output-fallback-task",
+      title: "Long output fallback test",
+      description: "Preserve late evidence in the synthetic partial fallback",
+      status: "in-progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const report = await __testOnlyResolveSubagentFinalReport(task, resultFilePath, {
+      runId: "run-long-output",
+      success: true,
+      output: longOutput,
+      error: "",
+    } as any, false, { successWaitMs: 50, successPollMs: 10 });
+
+    assert.match(report, /^Status: partial/m);
+    assert.match(report, /Late evidence marker: the real verification details live after the old 800-character cutoff\./);
+    assert.match(report, /Follow-up detail: the fallback should keep this sentence too\./);
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("successful subagent runs with only skeleton output are downgraded to partial reports", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-skeleton-output-"));
   try {
@@ -1130,6 +1177,73 @@ test("session recovery prefers a complete report written after a prompt error", 
   }
 });
 
+test("prompt errors still preserve a structured partial report body from tool output", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-prompt-error-partial-report-"));
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = directory;
+  process.env.HOME = directory;
+
+  try {
+    const { __testOnlyExtractResultFromSessions } = await import(`../src/autonomous-actions.js?prompt-error-partial-report=${Date.now()}`);
+    const sessionsDir = path.join(directory, ".openclaw", "agents", "main", "sessions");
+    await fs.promises.mkdir(sessionsDir, { recursive: true });
+    const resultFilePath = path.join(directory, "prompt-error-partial-result.md");
+    const partialReport = `Status: partial
+Task: prompt-error-partial-report-task
+Finished: 2026-08-25T00:00:00.000Z
+
+## Outcome
+Preserved the structured report body after a prompt error.
+
+## Changes
+Updated src/autonomous-actions.ts so tool-written report bodies now influence prompt-error recovery.
+
+## Verification
+Verified the session recovery path keeps report evidence instead of collapsing to a short failure summary.
+
+## Metrics
+The recovered report retained concrete changes, verification, and evidence.
+
+## Next
+Keep the prompt-error path aligned with the non-error recovery path.`;
+    await fs.promises.writeFile(path.join(sessionsDir, "prompt-error-partial.jsonl"), [
+      JSON.stringify({ type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: prompt-error-partial-report-task\n${resultFilePath}` } }),
+      JSON.stringify({ type: "custom", customType: "openclaw:prompt-error", data: { error: "temporary timeout" } }),
+      JSON.stringify({ type: "tool.result", tool: "write", data: { output: partialReport } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: "完成。" } }),
+    ].join("\n"), "utf8");
+
+    const task = {
+      id: "prompt-error-partial-report-task",
+      title: "Prompt error partial report",
+      description: "A prompt error must not erase a structured partial report body",
+      status: "in-progress",
+      createdAt: Date.now() - 1_000,
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
+    assert.equal(recovered?.status, "failed");
+    assert.match(recovered?.result ?? "", /Status: partial/);
+    assert.match(recovered?.result ?? "", /## Outcome/);
+    assert.match(recovered?.result ?? "", /## Changes/);
+    assert.match(recovered?.result ?? "", /## Verification/);
+    assert.match(recovered?.result ?? "", /prompt error/i);
+    assert.doesNotMatch(recovered?.result ?? "", /No confirmed final change set captured by Soul/);
+  } finally {
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("timed out subagent output can still recover a complete final report", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-timeout-output-report-"));
   try {
@@ -1162,6 +1276,50 @@ test("timed out subagent output can still recover a complete final report", asyn
     assert.match(report, /^Status: completed/m);
     assert.match(report, /输出回收路径/);
   } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("timed out subagent waits for a delayed complete report instead of settling on partial", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-timeout-partial-then-final-"));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { __testOnlyResolveSubagentFinalReport } = await import(`../src/autonomous-actions.js?timeout-partial-then-final=${Date.now()}`);
+    const resultFilePath = path.join(directory, "result.md");
+    const partialReport = `Status: partial\n\n## Outcome\nThe runner stopped before the report file settled.\n\n## Changes\nA change may have been made.\n\n## Verification\nVerification output was not recovered.`;
+    const finalReport = `Status: completed\n\n## Outcome\n子代理在超时后仍补写出了完整终稿。\n\n## Changes\n已避免 partial 抢跑完整报告。\n\n## Verification\n完整报告在等待窗口内被回收。`;
+    await fs.promises.writeFile(resultFilePath, partialReport, "utf8");
+
+    timer = setTimeout(() => {
+      void fs.promises.writeFile(resultFilePath, finalReport, "utf8");
+    }, 1_000);
+
+    const task = {
+      id: "timeout-partial-then-final-task",
+      title: "超时后 partial 让位给完整报告",
+      description: "验证失败/超时路径不会把 partial 当作终点",
+      status: "in-progress",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      sourceThoughtId: "report-test",
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const report = await __testOnlyResolveSubagentFinalReport(task, resultFilePath, {
+      runId: "run-timeout-partial-then-final",
+      success: false,
+      output: partialReport,
+      error: "TimeoutError: subagent exceeded its budget",
+    } as any, false, { failureWaitMs: 2_000, failurePollMs: 50 });
+
+    assert.match(report, /^Status: completed/m);
+    assert.match(report, /避免 partial 抢跑完整报告/);
+    assert.doesNotMatch(report, /did not produce a complete final report/);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
 });

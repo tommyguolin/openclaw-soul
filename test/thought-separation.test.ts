@@ -713,6 +713,28 @@ test("daily help routes concrete user context to proactive check-in", () => {
   assert.equal(help && getActionForOpportunity(help, ego).actionType, "proactive-check-in");
 });
 
+test("daily help does not turn a bare preference into proactive outreach", () => {
+  const ego = createDefaultEgoState();
+  const now = Date.now();
+  ego.userFacts.push({
+    id: "preference",
+    category: "preference",
+    content: "Prefer short, direct responses for response length",
+    confidence: 0.95,
+    source: "explicit",
+    firstMentionedAt: now,
+    updatedAt: now,
+    timesConfirmed: 1,
+  });
+  const ctx = context(ego);
+  const opportunities = detectThoughtOpportunities({
+    ...ctx,
+    timeSinceLastInteraction: 45 * 60 * 1000,
+    currentHour: 15,
+  });
+  assert.equal(opportunities.some((opportunity) => opportunity.type === "help-offer"), false);
+});
+
 test("daily help rotates away from a recently covered topic without limiting total outreach", () => {
   const now = Date.now();
   const ego = createDefaultEgoState();

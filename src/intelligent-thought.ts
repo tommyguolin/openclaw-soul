@@ -877,10 +877,10 @@ function buildDailyHelpOpportunity(
 
   const candidates: DailyHelpCandidate[] = [];
   for (const fact of activeUserFacts(ego)) {
-    if (!["project", "interest", "tech_stack", "preference"].includes(fact.category)) continue;
+    if (!["project", "interest", "tech_stack"].includes(fact.category)) continue;
     const lane = fact.category === "project"
       ? "project"
-      : fact.category === "preference" ? "user-preference" : "interest";
+      : "interest";
     candidates.push({
       kind: `user ${fact.category}`,
       lane,
