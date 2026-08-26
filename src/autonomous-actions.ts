@@ -742,6 +742,7 @@ function buildFailureTaskReport(task: AutonomousTask, detail: string): string {
   const header = `Status: failed
 Task: ${task.id}
 Finished: ${new Date().toISOString()}`;
+  const evidence = detail.trim().slice(0, 8000);
   return `${header}
 
 ## Outcome
@@ -756,34 +757,114 @@ The task failed before verification could be confirmed.
 ## Metrics
 No reliable before/after metrics were captured.
 
+## Evidence
+${evidence}
+
 ## Next
 Run a smaller bounded iteration and write the report incrementally before launching any long benchmark or backtest.
+`;
+}
 
-## Failure Detail
-${detail.trim().slice(0, 8000)}`;
+function extractSectionedReportDetails(detail: string): Partial<Record<"Outcome" | "Changes" | "Verification" | "Metrics" | "Next", string>> {
+  const text = detail.replace(/<think[\s\S]*?<\/think>/gi, "").trim();
+  if (!text) return {};
+
+  const headingMap: Record<string, "Outcome" | "Changes" | "Verification" | "Metrics" | "Next"> = {
+    outcome: "Outcome",
+    result: "Outcome",
+    changes: "Changes",
+    change: "Changes",
+    modifications: "Changes",
+    verification: "Verification",
+    validate: "Verification",
+    validation: "Verification",
+    metrics: "Metrics",
+    metric: "Metrics",
+    next: "Next",
+    followup: "Next",
+    "follow-up": "Next",
+    "next steps": "Next",
+    结果: "Outcome",
+    变更: "Changes",
+    修改: "Changes",
+    验证: "Verification",
+    指标: "Metrics",
+    后续: "Next",
+    下一步: "Next",
+  };
+
+  const sections: Partial<Record<"Outcome" | "Changes" | "Verification" | "Metrics" | "Next", string>> = {};
+  const buffers: Partial<Record<"Outcome" | "Changes" | "Verification" | "Metrics" | "Next", string[]>> = {};
+  const lines = text.split(/\r?\n/);
+  let current: keyof typeof buffers | null = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      const normalized = heading[1].trim().toLowerCase();
+      current = null;
+      for (const [key, section] of Object.entries(headingMap)) {
+        if (normalized === key || normalized.startsWith(`${key} `) || normalized.startsWith(`${key}:`)) {
+          current = section;
+          break;
+        }
+      }
+      continue;
+    }
+    if (!current) continue;
+    if (!buffers[current]) buffers[current] = [];
+    buffers[current]!.push(line.trim());
+  }
+
+  for (const key of Object.keys(buffers) as Array<keyof typeof buffers>) {
+    const content = buffers[key]?.join("\n").trim();
+    if (content) sections[key] = content.slice(0, 2000);
+  }
+
+  return sections;
 }
 
 function buildPartialTaskReport(task: AutonomousTask, detail: string): string {
   const header = `Status: partial
 Task: ${task.id}
 Finished: ${new Date().toISOString()}`;
+  const evidence = detail.trim().slice(0, 8000);
+  const extracted = extractSectionedReportDetails(detail);
+  const outcome = extracted.Outcome
+    ? `Recovered from session evidence:\n${extracted.Outcome}`
+    : "The autonomous task produced a partial finding but did not write a complete final report before the budget expired.";
+  const changes = extracted.Changes
+    ? extracted.Changes
+    : "No confirmed final change set was captured by Soul.";
+  const verification = extracted.Verification
+    ? extracted.Verification
+    : "Partial verification or observations may exist in the captured output below, but the task did not provide a complete command/result report.";
+  const metrics = extracted.Metrics
+    ? extracted.Metrics
+    : "Captured partial output follows in the evidence section below.";
+  const next = extracted.Next
+    ? extracted.Next
+    : "Continue from this partial finding with a smaller follow-up task. The next task should write Status: partial before attempting any fix, then overwrite it only after verification is complete.";
   return `${header}
 
 ## Outcome
-The autonomous task produced a partial finding but did not write a complete final report before the budget expired.
+${outcome}
 
 ## Changes
-No confirmed final change set was captured by Soul.
+${changes}
 
 ## Verification
-Partial verification or observations may exist in the captured output below, but the task did not provide a complete command/result report.
+${verification}
 
 ## Metrics
-Captured partial output:
-${detail.trim().slice(0, 8000)}
+${metrics}
+
+## Evidence
+${evidence}
 
 ## Next
-Continue from this partial finding with a smaller follow-up task. The next task should write Status: partial before attempting any fix, then overwrite it only after verification is complete.`;
+${next}`;
 }
 
 function buildBoundedLocalTaskReport(params: {
@@ -3335,7 +3416,31 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
         // English keywords alone or genuine partial work collapses into a bare
         // generic failure summary.
         /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(source)
-        || /(修复|修复了|已修复|修改|改动|完成|完成度|验证|通过|失败|错误|问题|原因|根因|分析|发现|改进|优化|新增|删除|正常|成功|结果|指标|编译|构建|测试|运行)/.test(source);
+        || /(修复|修复了|已修复|修改|改动|完成|完成度|验证|通过|失败|错误|问题|原因|根因|分析|发现|改进|优化|新增|删除|正常|成功|结果|指标|编译|构建|测试|运行)/.test(source)
+        || hasStructuredPartialSignals(source);
+      const hasStructuredPartialSignals = (source: string): boolean => {
+        const text = source.replace(/<think[\s\S]*?<\/think>/gi, "").trim();
+        if (!text) return false;
+        const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const sectionHeaders = text.match(/^##\s+\S[^\r\n]*/gm) ?? [];
+        const bodyLines = lines.filter((line) =>
+          !/^Status:\s*/i.test(line)
+          && !/^(?:Task|Title|Target|Started|Finished|Budget|Report):\s*/i.test(line)
+          && !/^##\s+\S/.test(line)
+          && !/^[-=]{3,}$/.test(line)
+        );
+        const concreteEvidenceLine = (line: string): boolean => {
+          if (!/[A-Za-z0-9\u4e00-\u9fff]/.test(line)) return false;
+          if (/^(?:No (?:files|changes|verification|metrics|issues)|没有(?:修改任何文件|执行验证)|暂无|待补充|待完善|待完成|未执行|not run|none|pending\.?|tbd|todo|n\/a|占位)$/i.test(line)) return false;
+          return /(?:\b\d+(?:\.\d+)?(?:\/\d+)?\b|0x[0-9a-f]+|[A-Za-z]:\\|\/|\.ts\b|\.js\b|\.md\b|exit\s*code|code\s*0\b|->|=>|[:=]\s*[\w./\\-]+)/i.test(line);
+        };
+        if (sectionHeaders.length >= 2) {
+          const concreteCount = bodyLines.filter(concreteEvidenceLine).length;
+          if (concreteCount >= 2) return true;
+          if (concreteCount >= 1 && bodyLines.length >= 3) return true;
+        }
+        return bodyLines.some((line) => /^\s*[-*]\s+\S/.test(line) && concreteEvidenceLine(line));
+      };
       const bestAssistantText = allAssistantTexts.length > 0
         ? allAssistantTexts.sort((a, b) => b.length - a.length)[0]
         : lastAssistantText;
@@ -3353,8 +3458,8 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
           `Error: ${promptError}`,
           toolFailure ? `Last tool failure: ${toolFailure}` : "",
           lastAssistantText ? `Last assistant text: ${lastAssistantText.slice(0, 600)}` : "",
-          bestEvidenceText && bestEvidenceText !== lastAssistantText
-            ? `Best evidence excerpt (${bestEvidenceText.length} chars): ${bestEvidenceText.slice(0, 1600)}`
+          bestEvidenceText
+            ? `Recovered evidence (${bestEvidenceText.length} chars):\n${bestEvidenceText.slice(0, 6000)}`
             : "",
         ].filter(Boolean).join("\n");
         // Even with a prompt error, substantive partial work that survives in
@@ -3385,7 +3490,7 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
         // both the hasUsefulPartial check and the detail output.
         const detail = `Agent session ${name.name} stopped before producing a final result file${task.resultFilePath ? ` (${task.resultFilePath})` : ""}.${
           bestText !== lastAssistantText
-            ? ` Best analysis excerpt (${bestText.length} chars): ${bestText.slice(0, 1600)}`
+            ? ` Recovered evidence (${bestText.length} chars):\n${bestText.slice(0, 6000)}`
             : ` Last partial output: ${lastAssistantText.slice(0, 1200)}`
         }`;
         return {

@@ -790,7 +790,7 @@ test("session recovery preserves tool-result evidence when there is no substanti
     const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
     assert.equal(recovered?.status, "failed");
     assert.match(recovered?.result ?? "", /stale-timeout race/);
-    assert.match(recovered?.result ?? "", /Best analysis excerpt/);
+    assert.match(recovered?.result ?? "", /Recovered evidence/);
     assert.doesNotMatch(recovered?.result ?? "", /No files were changed|No confirmed final change set captured by Soul/);
   } finally {
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -1234,6 +1234,132 @@ Keep the prompt-error path aligned with the non-error recovery path.`;
     assert.match(recovered?.result ?? "", /## Changes/);
     assert.match(recovered?.result ?? "", /## Verification/);
     assert.match(recovered?.result ?? "", /prompt error/i);
+    assert.doesNotMatch(recovered?.result ?? "", /No confirmed final change set captured by Soul/);
+  } finally {
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("prompt-error fallback partial reports keep an explicit evidence block instead of collapsing to a short summary", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-prompt-issue-evidence-block-"));
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = directory;
+  process.env.HOME = directory;
+
+  try {
+    const { __testOnlyExtractResultFromSessions } = await import(`../src/autonomous-actions.js?prompt-issue-evidence-block=${Date.now()}`);
+    const sessionsDir = path.join(directory, ".openclaw", "agents", "main", "sessions");
+    await fs.promises.mkdir(sessionsDir, { recursive: true });
+    const resultFilePath = path.join(directory, "prompt-issue-evidence-block-result.md");
+    const toolEvidence = `Task: prompt-issue-evidence-block-task
+
+## Outcome
+保留了变化、验证和证据的结构。
+
+## Changes
+- 把 prompt-error 兜底从短摘要改成显式证据块。
+
+## Verification
+- 通过回归测试确认报告不再被压扁。`;
+    await fs.promises.writeFile(path.join(sessionsDir, "prompt-issue-evidence-block.jsonl"), [
+      JSON.stringify({ type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: prompt-issue-evidence-block-task\n${resultFilePath}` } }),
+      JSON.stringify({ type: "custom", customType: "openclaw:prompt-error", data: { error: "temporary timeout" } }),
+      JSON.stringify({ type: "tool.result", tool: "write", data: { output: toolEvidence } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: "完成。" } }),
+    ].join("\n"), "utf8");
+
+    const task = {
+      id: "prompt-issue-evidence-block-task",
+      title: "Prompt error evidence block",
+      description: "A prompt error must keep the recovered evidence block",
+      status: "in-progress",
+      createdAt: Date.now() - 1_000,
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
+    assert.equal(recovered?.status, "failed");
+    assert.match(recovered?.result ?? "", /^Status: partial/m);
+    assert.match(recovered?.result ?? "", /## Evidence/);
+    assert.match(recovered?.result ?? "", /Recovered evidence/);
+    assert.match(recovered?.result ?? "", /把 prompt-error 兜底从短摘要改成显式证据块/);
+    assert.match(recovered?.result ?? "", /通过回归测试确认报告不再被压扁/);
+    assert.doesNotMatch(recovered?.result ?? "", /No confirmed final change set captured by Soul/);
+  } finally {
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("prompt-error fallback treats structured keyword-sparse evidence as useful partial work", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-prompt-structured-evidence-"));
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = directory;
+  process.env.HOME = directory;
+
+  try {
+    const { __testOnlyExtractResultFromSessions } = await import(`../src/autonomous-actions.js?prompt-structured-evidence=${Date.now()}`);
+    const sessionsDir = path.join(directory, ".openclaw", "agents", "main", "sessions");
+    await fs.promises.mkdir(sessionsDir, { recursive: true });
+    const resultFilePath = path.join(directory, "prompt-structured-evidence-result.md");
+    const structuredEvidence = `Task: prompt-structured-evidence-task
+
+## Outcome
+- K:\\test_code\\openclaw-soul\\src\\autonomous-actions.ts
+
+## Changes
+- 3/3
+
+## Verification
+- code 0
+
+## Metrics
+- 12 -> 11
+
+## Next
+- follow up`;
+    await fs.promises.writeFile(path.join(sessionsDir, "prompt-structured-evidence.jsonl"), [
+      JSON.stringify({ type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: prompt-structured-evidence-task\n${resultFilePath}` } }),
+      JSON.stringify({ type: "custom", customType: "openclaw:prompt-error", data: { error: "temporary timeout" } }),
+      JSON.stringify({ type: "tool.result", tool: "write", data: { output: structuredEvidence } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: "Done." } }),
+    ].join("\n"), "utf8");
+
+    const task = {
+      id: "prompt-structured-evidence-task",
+      title: "Structured evidence prompt error",
+      description: "Prompt error recovery should keep structured evidence without keyword hints",
+      status: "in-progress",
+      createdAt: Date.now() - 1_000,
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
+    assert.equal(recovered?.status, "failed");
+    assert.match(recovered?.result ?? "", /^Status: partial/m);
+    assert.match(recovered?.result ?? "", /Recovered from session evidence/);
+    assert.match(recovered?.result ?? "", /## Changes[\s\S]*3\/3/);
+    assert.match(recovered?.result ?? "", /## Verification[\s\S]*code 0/);
+    assert.match(recovered?.result ?? "", /## Metrics[\s\S]*12 -> 11/);
+    assert.match(recovered?.result ?? "", /## Next[\s\S]*follow up/);
+    assert.match(recovered?.result ?? "", /## Evidence[\s\S]*K:\\test_code\\openclaw-soul\\src\\autonomous-actions\.ts/);
     assert.doesNotMatch(recovered?.result ?? "", /No confirmed final change set captured by Soul/);
   } finally {
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;

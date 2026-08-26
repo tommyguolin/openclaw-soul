@@ -1795,6 +1795,18 @@ test("a topic-local quality rejection does not throttle every proactive lane", (
   assert.equal(refreshed.noProgressActionBackoff["proactive-check-in"]?.count, 1);
 });
 
+test("content-gate skips do not create proactive backoff pressure", () => {
+  const service = new ThoughtService({ thoughtFrequency: 0.35 });
+  const internals = service as unknown as {
+    updateNoProgressBackoff(actionType: string, result: string): void;
+    noProgressActionBackoff: Record<string, { count: number; until: number }>;
+  };
+  internals.updateNoProgressBackoff("proactive-check-in", "skipped-no-content");
+  assert.equal(internals.noProgressActionBackoff["proactive-check-in"], undefined);
+  internals.updateNoProgressBackoff("proactive-check-in", "skipped-incomplete-message");
+  assert.equal(internals.noProgressActionBackoff["proactive-check-in"], undefined);
+});
+
 test("a substantive outbound answer closes the latest question replay", () => {
   const ego = createDefaultEgoState();
   const now = Date.now();
