@@ -1576,22 +1576,24 @@ export class ThoughtService {
       // 任务轮询不能被活跃对话挡住，否则子代理即使已经写完结果，也要等静默窗口结束才会被回收。
       await this.pollActiveTasks();
       const quietRemainingMs = await this.activeConversationQuietRemainingMs();
-      if (quietRemainingMs > 0) {
+      const activeConversation = quietRemainingMs > 0;
+      if (activeConversation) {
         log.debug(
           `Soul background cycle deferred during active conversation ` +
           `(${Math.ceil(quietRemainingMs / 1000)}s remaining)`,
         );
-        return;
       }
-      await this.syncSelfImprovementGoal();
-      // autonomousActions=false is a deliberate read-only operating mode.
-      // Do not consume proactive outreach by repeatedly asking the user to
-      // override that safety choice.
-      await this.maybeRefreshWorkspaceContext();
-      await this.flushPendingMessage();
-      const maintenanceRan = await this.runMaintenanceIfDue();
-      if (!maintenanceRan) {
-        await this.checkAndGenerateThought();
+      if (!activeConversation) {
+        await this.syncSelfImprovementGoal();
+        // autonomousActions=false is a deliberate read-only operating mode.
+        // Do not consume proactive outreach by repeatedly asking the user to
+        // override that safety choice.
+        await this.maybeRefreshWorkspaceContext();
+        await this.flushPendingMessage();
+        const maintenanceRan = await this.runMaintenanceIfDue();
+        if (!maintenanceRan) {
+          await this.checkAndGenerateThought();
+        }
       }
       await this.runCognitionObserverIfEnabled();
       if (this.cognitionMode !== "primary") await this.maybeGenerateShadowThought();

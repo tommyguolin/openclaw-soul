@@ -3410,14 +3410,6 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
         && !hasUnresolvedTemplatePlaceholders(substantivePartial)) {
         return { status: "failed", result: substantivePartial };
       }
-      const hasUsefulPartial = (source: string): boolean =>
-        // Language-agnostic: a subagent may write its evidence in English,
-        // Chinese (zh-CN) or a mix, so the useful-partial gate must not rely on
-        // English keywords alone or genuine partial work collapses into a bare
-        // generic failure summary.
-        /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(source)
-        || /(修复|修复了|已修复|修改|改动|完成|完成度|验证|通过|失败|错误|问题|原因|根因|分析|发现|改进|优化|新增|删除|正常|成功|结果|指标|编译|构建|测试|运行)/.test(source)
-        || hasStructuredPartialSignals(source);
       const hasStructuredPartialSignals = (source: string): boolean => {
         const text = source.replace(/<think[\s\S]*?<\/think>/gi, "").trim();
         if (!text) return false;
@@ -3441,13 +3433,27 @@ function extractResultFromSessions(task: AutonomousTask, sinceMs: number, zh: bo
         }
         return bodyLines.some((line) => /^\s*[-*]\s+\S/.test(line) && concreteEvidenceLine(line));
       };
-      const bestAssistantText = allAssistantTexts.length > 0
-        ? allAssistantTexts.sort((a, b) => b.length - a.length)[0]
-        : lastAssistantText;
-      const bestToolText = reportCandidates.length > 0
-        ? reportCandidates.sort((a, b) => b.length - a.length)[0]
+      const hasUsefulPartial = (source: string): boolean =>
+        // Language-agnostic: a subagent may write its evidence in English,
+        // Chinese (zh-CN) or a mix, so the useful-partial gate must not rely on
+        // English keywords alone or genuine partial work collapses into a bare
+        // generic failure summary.
+        /\b(done|fail(?:ed|ure)?|passes|improved?|worse|bug|root cause|clear|metric|result|verified?|fixed?|applied|completed|error|issue|analysis|identified?|found|discovered|root|stream|connection|timeout|disconnect)\b/i.test(source)
+        || /(修复|修复了|已修复|修改|改动|完成|完成度|验证|通过|失败|错误|问题|原因|根因|分析|发现|改进|优化|新增|删除|正常|成功|结果|指标|编译|构建|测试|运行)/.test(source)
+        || hasStructuredPartialSignals(source);
+      const scoreEvidenceText = (source: string): number => {
+        if (hasStructuredPartialSignals(source)) return 3;
+        if (hasUsefulPartial(source)) return 2;
+        return 1;
+      };
+      const evidenceCandidates = Array.from(new Set([
+        ...reportCandidates,
+        ...allAssistantTexts,
+        lastAssistantText,
+      ].filter((item): item is string => Boolean(item))));
+      const bestEvidenceText = evidenceCandidates.length > 0
+        ? evidenceCandidates.sort((a, b) => scoreEvidenceText(b) - scoreEvidenceText(a) || b.length - a.length)[0]
         : "";
-      const bestEvidenceText = [bestAssistantText, bestToolText].filter((item): item is string => Boolean(item)).sort((a, b) => b.length - a.length)[0] ?? "";
 
       // A prompt/tool error can occur before a later recovery write. Only turn
       // it into a failure after scanning the whole session for a final report.

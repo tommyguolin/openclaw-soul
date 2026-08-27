@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { __testOnlyClassifySkipOutcome, assessOutgoingProactiveMessage, classifyProactiveResponseDepth, getActionCooldownState, getProactiveMessageLimitReasonForMemories, isLikelyIncompleteProactiveMessage, isLocalProjectEvidenceQuery, isRepairableProactiveQualityReason, markActionExecuted } from "../src/action-executor.js";
+import { __testOnlyClassifySkipOutcome, __testOnlyHasUsableContentSource, assessOutgoingProactiveMessage, classifyProactiveResponseDepth, getActionCooldownState, getProactiveMessageLimitReasonForMemories, isLikelyIncompleteProactiveMessage, isLocalProjectEvidenceQuery, isRepairableProactiveQualityReason, markActionExecuted } from "../src/action-executor.js";
 import { createDefaultEgoState, saveEgoStore } from "../src/ego-store.js";
 import { buildMaintenanceBacklog, collectKnownLocalEvidenceTargets, detectMaintenanceOpportunities, detectThoughtOpportunities, generateIntelligentThought, getActionForOpportunity, type DetectedThoughtOpportunity } from "../src/intelligent-thought.js";
 import { ThoughtService } from "../src/thought-service.js";
@@ -44,6 +44,14 @@ test("proactive response depth preserves concise social notes but expands techni
   assert.equal(classifyProactiveResponseDepth({
     ...base, actionParams: { mentorGuidance: true },
   }), "deep");
+});
+
+test("content pushes require a concrete web source that can be shown to the user", () => {
+  assert.equal(__testOnlyHasUsableContentSource("https://example.com/release"), true);
+  assert.equal(__testOnlyHasUsableContentSource("http://example.com/update"), true);
+  assert.equal(__testOnlyHasUsableContentSource(""), false);
+  assert.equal(__testOnlyHasUsableContentSource("not a URL"), false);
+  assert.equal(__testOnlyHasUsableContentSource("file:///private-notes"), false);
 });
 
 test("proactive completion guard rejects dangling long messages", () => {
@@ -419,13 +427,14 @@ test("active inbound conversation defers the Soul background cycle for two minut
   }
 });
 
-test("active inbound conversation still polls autonomous tasks before deferring the rest of the cycle", async () => {
+test("active inbound conversation still polls autonomous tasks while allowing mature expression", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-conversation-poll-"));
   try {
     const storePath = path.join(directory, "ego.json");
     const service = new ThoughtService({ storePath });
     let pollCalls = 0;
     let syncCalls = 0;
+    let expressionCalls = 0;
     type TickInternals = {
       tick(): Promise<void>;
       applyDecay(): Promise<void>;
@@ -459,12 +468,13 @@ test("active inbound conversation still polls autonomous tasks before deferring 
     internals.runCognitionObserverIfEnabled = async () => {};
     internals.maybeGenerateShadowThought = async () => {};
     internals.maybeAttendThoughtPoolCandidate = async () => {};
-    internals.maybeExpressMatureThought = async () => {};
+    internals.maybeExpressMatureThought = async () => { expressionCalls += 1; };
 
     await internals.tick();
 
     assert.equal(pollCalls, 1);
     assert.equal(syncCalls, 0);
+    assert.equal(expressionCalls, 1);
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }

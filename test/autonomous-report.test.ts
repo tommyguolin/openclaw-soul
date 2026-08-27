@@ -1370,6 +1370,73 @@ test("prompt-error fallback treats structured keyword-sparse evidence as useful 
   }
 });
 
+test("prompt-error recovery prefers structured evidence over a longer assistant narrative", async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-prompt-structured-preference-"));
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = directory;
+  process.env.HOME = directory;
+
+  try {
+    const { __testOnlyExtractResultFromSessions } = await import(`../src/autonomous-actions.js?prompt-structured-preference=${Date.now()}`);
+    const sessionsDir = path.join(directory, ".openclaw", "agents", "main", "sessions");
+    await fs.promises.mkdir(sessionsDir, { recursive: true });
+    const resultFilePath = path.join(directory, "prompt-structured-preference-result.md");
+    const structuredEvidence = `Task: prompt-structured-preference-task
+
+## Outcome
+Recovered from session evidence.
+
+## Changes
+- 保留结构化证据，不让更长的助手叙述覆盖它。
+
+## Verification
+- code 0
+
+## Metrics
+- 12 -> 11`;
+    const assistantNarrative = [
+      "I traced the report recovery path, confirmed the session contained useful partial work,",
+      "and noted that the task had been fixed and verified before the prompt error surfaced.",
+      "This narration is intentionally longer than the tool result so the recovery logic must",
+      "prefer the structured evidence block instead of selecting text purely by length.",
+    ].join(" ").repeat(3);
+    await fs.promises.writeFile(path.join(sessionsDir, "prompt-structured-preference.jsonl"), [
+      JSON.stringify({ type: "message", message: { role: "user", content: `[Soul Autonomous Improvement Task]\nTask: prompt-structured-preference-task\n${resultFilePath}` } }),
+      JSON.stringify({ type: "custom", customType: "openclaw:prompt-error", data: { error: "temporary timeout" } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: assistantNarrative } }),
+      JSON.stringify({ type: "tool.result", tool: "write", data: { output: structuredEvidence } }),
+    ].join("\n"), "utf8");
+
+    const task = {
+      id: "prompt-structured-preference-task",
+      title: "Structured evidence preference",
+      description: "Structured evidence should beat a longer narrative in prompt-error recovery",
+      status: "in-progress",
+      createdAt: Date.now() - 1_000,
+      updatedAt: Date.now(),
+      steps: [],
+      resultFilePath,
+      requiresWritePermission: true,
+      resultDelivered: false,
+    } as any;
+
+    const recovered = __testOnlyExtractResultFromSessions(task, task.createdAt, false);
+    assert.equal(recovered?.status, "failed");
+    assert.match(recovered?.result ?? "", /^Status: partial/m);
+    assert.match(recovered?.result ?? "", /Recovered from session evidence/);
+    assert.match(recovered?.result ?? "", /保留结构化证据/);
+    assert.match(recovered?.result ?? "", /## Verification/);
+    assert.match(recovered?.result ?? "", /code 0/);
+  } finally {
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("timed out subagent output can still recover a complete final report", async () => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soul-timeout-output-report-"));
   try {

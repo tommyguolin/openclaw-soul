@@ -85,6 +85,19 @@ function isTimeSensitiveTopic(text: string): boolean {
   return TIME_SENSITIVE_PATTERNS.some((p) => p.test(text));
 }
 
+/** User-visible discoveries must point to a concrete, safe-to-share web source. */
+function hasUsableContentSource(source: string | undefined): source is string {
+  if (!source) return false;
+  try {
+    const url = new URL(source);
+    return url.protocol === "https:" || url.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+export const __testOnlyHasUsableContentSource = hasUsableContentSource;
+
 export function isLocalProjectEvidenceQuery(text: string): boolean {
   return /\b(?:OOS|CAGR|MaxDD|drawdown|backtest|eth_live|v\d+|script|deploy)\b|回测|最大回撤|收益|盈亏|日志|脚本|部署|本地|哪一个|哪个版本|最优/i.test(text);
 }
@@ -2394,7 +2407,7 @@ Describe the interesting findings completely. Be specific — mention actual nam
     return { result: { type: "proactive-content-push", success: true, result: "skipped-no-search-evidence" }, metricsChanged: [] };
   }
 
-  if (interestRadar && !articleUrl) {
+  if (!hasUsableContentSource(articleUrl)) {
     return { result: { type: "proactive-content-push", success: true, result: "skipped-no-source" }, metricsChanged: [] };
   }
 
@@ -2416,8 +2429,8 @@ Describe the interesting findings completely. Be specific — mention actual nam
 **Why this connects**: ${bridge ?? why ?? "It is related to the user's interests."}
 **Exploration lens**: ${explorationLens}
 **What you found**: ${articleContent}
-${articleUrl ? `**Source**: ${articleUrl}` : ""}
-${interestRadar ? "**Radar requirement**: Treat this as a fresh, sourced update. Do not claim recency beyond the supplied evidence, and include the source URL." : ""}
+**Source**: ${articleUrl}
+${interestRadar ? "**Radar requirement**: Treat this as a fresh, sourced update. Do not claim recency beyond the supplied evidence, and include the source URL." : "**Source requirement**: Treat this as a grounded finding. Include the supplied source URL and do not extend claims beyond its evidence."}
 
 **Relationship/personality profile**:
 ${describeRelationshipProfile(ego)}
@@ -2430,7 +2443,7 @@ Write a complete natural response sharing this find, with the same depth as the 
 - Make the connection to the user's original interest clear in one sentence
 - Prefer the user's stable long-term themes over one-off keywords
 - Highlight the most interesting point — be specific
-- ${articleUrl ? `Include the source URL at the end: ${articleUrl}` : "Do NOT make up URLs"}
+- Include the source URL at the end: ${articleUrl}
 - Do NOT use numbered lists
 - Do NOT say "I searched" or "I found an article" — share naturally like a friend would`;
 
@@ -2451,7 +2464,7 @@ Write a complete natural response sharing this find, with the same depth as the 
     return { result: { type: "proactive-content-push", success: true, result: "skipped-incomplete-message" }, metricsChanged: [] };
   }
   let finalMessage = depthAdjusted;
-  if (interestRadar && articleUrl && !finalMessage.includes(articleUrl)) {
+  if (!finalMessage.includes(articleUrl)) {
     finalMessage = `${finalMessage.trim()}\n\nSource: ${articleUrl}`;
   }
   if (finalMessage !== cleanedMessage) {
